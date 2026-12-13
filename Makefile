@@ -3,6 +3,12 @@ RACK_DIR ?= ./Rack-SDK
 # The SDK found, C++17 and the macOS workarounds, in a file of their own so
 # that any other plugin built from this tree shares them.
 include sdk.mk
+# Under GCC (Linux, Windows) the plugin's calls to its own functions go direct
+# rather than through the PLT, which changes no result. Apple clang ignores the
+# flag with a warning, and a Mach-O build binds them directly already.
+ifndef ARCH_MAC
+FLAGS += -fno-semantic-interposition
+endif
 
 # Two forms are built from this tree. A plain make (make dist, make install)
 # is the release form, the one the VCV Library builds: the dev modules' sources
@@ -21,6 +27,21 @@ else
 SOURCES += $(filter-out $(DEV_SOURCES),$(wildcard src/*.cpp))
 endif
 
+# Eco (experimental), the menu of strategies that trade exactness for CPU
+# (src/Eco.hpp), is in every build unless a release is made without it:
+# `make ATOMIC_ECO=0` (or ATOMIC_ECO=0 in the environment, which the sim's
+# builds read too, through shipped-flags) leaves no Eco item in any menu and
+# compiles every question a member asks of Eco to false, so the build plays
+# the exact engine whatever a patch says; what a patch saved of Eco is kept
+# and saved back untouched (`ECO_BUILT`).
+ATOMIC_ECO ?= 1
+ifeq ($(ATOMIC_ECO),0)
+EXTRA_FLAGS += -DATOMIC_NO_ECO
+FORM := $(ATOMIC_DEV)-noeco
+else
+FORM := $(ATOMIC_DEV)
+endif
+
 DISTRIBUTABLES += res
 DISTRIBUTABLES += window.json
 DISTRIBUTABLES += $(wildcard LICENSE*)
@@ -29,8 +50,8 @@ DISTRIBUTABLES += rigs
 
 include $(RACK_DIR)/plugin.mk
 
-# The objects remember which form they were built for, so a switch from one
-# to the other rebuilds them rather than linking the other form's plugin.cpp.
+# The objects remember which form they were built for, dev or release and
+# with Eco or without (FORM), so a switch from one to the other rebuilds them rather than linking the other form's plugin.cpp.
 # The form is written into build/form and compared by content when the
 # Makefile is read, and a switch deletes the other form's objects there, before
 # make has judged any target: a marker compared by age let objects of the other
@@ -39,8 +60,8 @@ include $(RACK_DIR)/plugin.mk
 # built. The goals that only call make again, or build or name nothing here,
 # leave the build alone.
 ifeq ($(filter-out dev dev-install tools tools-dist tools-install tools-clean distributables shipped-flags,$(or $(MAKECMDGOALS),all)),)
-else ifneq ($(shell cat build/form 2>/dev/null),$(ATOMIC_DEV))
-$(shell rm -rf build/src build/form-*; mkdir -p build; echo $(ATOMIC_DEV) > build/form)
+else ifneq ($(shell cat build/form 2>/dev/null),$(FORM))
+$(shell rm -rf build/src build/form-*; mkdir -p build; echo $(FORM) > build/form)
 endif
 
 # The dev form's package: dist packs the repo's plugin.json, so the dev
@@ -78,7 +99,8 @@ distributables:
 
 # The optimisation and floating-point flags the plugin is compiled with, the
 # SDK's and sdk.mk's together in the order the compiler meets them, for the
-# sim to build at the same (sim/flags.sh).
+# sim to build at the same (sim/flags.sh), and Eco left out where the build
+# leaves it out (ATOMIC_ECO=0), so the sim plays that build.
 .PHONY: shipped-flags
 shipped-flags:
-	@echo $(filter -O% -f%,$(CXXFLAGS))
+	@echo $(filter -O% -f% -DATOMIC_NO_ECO,$(CXXFLAGS))

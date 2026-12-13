@@ -15,8 +15,8 @@ L 1.6 29.8 | RUN | start and pause
 L 7.6 40.1 | BPM | +1 V doubles the tempo, -1 V halves it
 L 7.6 53.1 | CLK | follow an external clock
 L 7.6 66.2 | RATE | +1 V doubles the rate, -1 V halves it
-L 7.6 79.3 | RESET | restart the beat (see <a href="#reset">Reset</a>)
-L 7.6 92.3 | RUN | a gate: high runs, low stops
+L 7.6 79.3 | R.ALL | reset all: restart the beat and its SEQs (see <a href="#reset">Reset</a>)
+L 7.6 92.3 | RUN | a gate runs while high, a trigger toggles (see <a href="#run">Reset on run</a>)
 L 7.6 105.4 | RUN out | high while it runs
 L 7.6 117.9 | CLK out | the ticks, high for the first half of each
 R 7.6 16.7 | Frequency | 0.01 Hz to 20 kHz
@@ -25,7 +25,7 @@ R 13.6 29.8 | RUN | start and pause
 R 7.6 40.1 | V/OCT | +1 V raises it an octave
 R 7.6 53.1 | CLK | follow an oscillator's pitch (see <a href="#audio">Audio rate</a>)
 R 7.6 66.2 | RATE | +1 V doubles the rate, -1 V halves it
-R 7.6 79.3 | RESET | restart the cycle at once: a hard sync
+R 7.6 79.3 | S.ALL | sync all: the cycle and its SEQs restart at once, a hard sync
 R 7.6 92.3 | PHASE | shift the cycle, +10 V a whole cycle ahead
 R 7.6 105.4 | PHASE out | a ramp from 0 V to 10 V, once a cycle
 R 7.6 117.9 | CLK out | a square wave at the frequency, times the rate
@@ -56,18 +56,18 @@ clk-zoom-free-rate | The rate screen at x2.5, the pie half lit | <b>Free.</b> x2
 </section>
 
 <section id="reset"><h2>Reset</h2>
-<p>A trigger or a gate at RESET restarts the beat, and every SEQ the CLK drives goes back to step one.</p>
+<p>A trigger or a gate at R.ALL, reset all, restarts the beat, and every SEQ the CLK drives goes back to step one. In Hz the same jack reads S.ALL, sync all: the cycle and every SEQ it drives start again on the trigger itself (see <a href="#audio">Audio rate</a>). A CLK with no SEQ to drive names the jack plainly, RESET in BPM and SYNC in Hz.</p>
 <p>When step one then plays depends on the CLK:</p>
 <table class="keys"><thead><tr><th>The CLK</th><th>Step one plays</th></tr></thead><tbody>
 <tr><td>Running on its own tempo</td><td>At once: the CLK ticks on the reset.</td></tr>
 <tr><td>Following a cable in CLK</td><td>On the next trigger in CLK.</td></tr>
 <tr><td>Stopped</td><td>When RUN is pressed, with a tick. A reset does not start it.</td></tr>
 </tbody></table>
-<p id="run">RUN only pauses: pressed again, the CLK and its SEQs go on from where they stood.</p>
-<p>To start from step one every time, cable RUN out into the CLK's own RESET. Each start is then a reset, and step one plays the moment RUN is pressed.</p>
+<p id="run">A new CLK starts from step one every time: each start of RUN is also a reset, the same as a trigger into R.ALL, so step one plays the moment RUN is pressed, as a DAW's play does. That is Reset on run, ticked in the module's menu. Untick it and RUN only pauses: pressed again, the CLK and its SEQs go on from where they stood. The setting is saved with the patch, and a patch saved before it existed opens with it unticked, so it plays as it did.</p>
+<p>A gate into the RUN jack runs the CLK while it is high, and a short trigger toggles it, as a transport that pulses sends it. The jack tells which by itself; Auto, Gate or Toggle in the CLK's right-click menu can force one.</p>
 <h3 id="rig-reset">One cable for the whole rig</h3>
-<p>A CLK with nothing in its RESET resets with the CLK to its left. So one cable into the first CLK sends every SEQ of the rig back to step one together, which is how <a href="crv.html#envelope">envelopes</a> and sequences start on the same trigger. To restart one SEQ alone, use the <a href="seq.html#reset">SEQ's own RESET</a>.</p>
-[[spans clk-reset-rig | A TRG standing apart, cabled into the first CLK's RESET; a CLK, three CVs and a SEQ, then a second CLK, two CRVs drawing an envelope and a SEQ | One trigger, and both SEQs start again.
+<p>A CLK with nothing in its reset jack resets with the CLK to its left. So one cable into the first CLK sends every SEQ of the rig back to step one together, which is how <a href="crv.html#envelope">envelopes</a> and sequences start on the same trigger. To restart one SEQ alone, use the <a href="seq.html#reset">SEQ's own RERUN</a>.</p>
+[[spans clk-reset-rig | A TRG standing apart, cabled into the first CLK's R.ALL; a CLK, three CVs and a SEQ, then a second CLK, two CRVs drawing an envelope and a SEQ | One trigger, and both SEQs start again.
 0 0 | trigger
 2 6 | back to step one
 7 10 | and here too, through the second CLK
@@ -90,7 +90,7 @@ clk-bracket-word | The middle of a bracket, RESET in red under the pointer | Und
 <p>To hear a CLK in Hz, turn on BLEP in the module's menu, so its two outputs don't <a href="bonding.html#words">alias</a>. Leave it off for clocks and logic, where an edge should land exactly on a sample.</p>
 <p>A CLK in Hz drives its SEQs a step a tick, so a SEQ becomes an oscillator of whatever shape its steps draw. Set the CLK's rate to the number of steps before the SEQ repeats, x4 for four CRVs, and the frequency on the CLK is the frequency of the wave.</p>
 [[pic clk-osc | A CLK in Hz at 110 Hz and x4, four CRVs drawing a sine, and a SEQ | A sine at 110 Hz from four CRVs.]]
-<p>RESET and PHASE move the SEQs along with the CLK: another oscillator into RESET hard-syncs the drawn wave, and one into PHASE phase-modulates it.</p>
+<p>S.ALL and PHASE move the SEQs along with the CLK: another oscillator into S.ALL hard-syncs the drawn wave, and one into PHASE phase-modulates it.</p>
 <p id="follow-pitch">Patch an oscillator into CLK, and the CLK in Hz takes its pitch, as in BPM it takes a clock's tempo: each rising edge through 1 V starts a cycle, timed finer than a sample, so a drawn wave plays in tune with the oscillator. The screen shows the pitch heard, V/OCT then moves the rate by whole octaves, and the pitch stays when the cable is pulled. A reset waits for the cable's next cycle, as it waits for the next trigger in BPM.</p>
 <p>A SEQ under a CLK in Hz has its own anti-aliasing on from the start (see the <a href="seq.html#slew">SEQ guide</a>). The <a href="crv.html#stepped">CRV guide</a> shows other shapes to draw.</p>
 </section>

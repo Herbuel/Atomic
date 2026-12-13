@@ -108,6 +108,7 @@ struct Crv final : Cartridge, Probe {
 		TYPE_PARAM,  // the curve type, bend or spline, turned by a double click on the handle
 		OUT_VARIANT_PARAM, // the OUT jack's variant while a Seq steps me, its arrows' alone
 		IN_VARIANT_PARAM,  // and the IN jack's
+		GATE_PARAM,        // the gate pie over TRG, how long its pulses stand (`configGate`)
 		PARAMS_LEN
 	};
 	enum InputId {
@@ -159,16 +160,15 @@ struct Crv final : Cartridge, Probe {
 	make, never the glided one (`arcSeen`). */
 	Glide startGlide, endGlide, bendGlide;
 	CableLeft kept; // the start IN held in a bond, kept when it is pulled
-	bool wantsTick() override {
-		return startGlide.moving() || endGlide.moving() || bendGlide.moving() || Cartridge::wantsTick();
+	bool busy() override {
+		return startGlide.moving() || endGlide.moving() || bendGlide.moving() || Cartridge::busy();
 	}
-	bool everySample(const ProcessArgs& args) override {
-		const bool own = Cartridge::everySample(args); // first, which lends the jack to JUMP
+	bool sample(const ProcessArgs& args) override { // after the base, which lends the jack to JUMP
 		const bool land = landing();
 		bool glided = !kept.holding() && startGlide.step(params[START_PARAM].getValue(), args.sampleRate, args.frame, land);
 		glided |= endGlide.step(params[END_PARAM].getValue(), args.sampleRate, args.frame, land);
 		glided |= bendGlide.step(params[SHAPE_PARAM].getValue(), args.sampleRate, args.frame, land);
-		return own || glided;
+		return glided;
 	}
 	bool glidesNow() const { return p != pSet || e != eSet || c != cSet; }
 	// The arc I play: worked out by the last of my block and told me, or by
@@ -192,8 +192,16 @@ struct Crv final : Cartridge, Probe {
 		joinedOut = out;
 		prevB = prev;
 		toldArc = true;
+		// Written, and no wake asked for it: told, I stand in a bond, where my
+		// jack is my start whatever my arc, and what plays the arc reads it
+		// where it stands. Only my screen is owed it, by this wake's publish,
+		// which a chained slot's reach brings me (`tree::build`).
 		written();
-		wake();
+	}
+	/** A CRV that is not the last of its block reads of a CRV to its left
+	only the window it borrows (`windowSource`): its arc is the last's to say. */
+	bool readsLaneOnly(const tree::Node* child) const override {
+		return chained() && (child->traits & tree::T_CRV);
 	}
 	float lo = -CV_VOLTS, hi = CV_VOLTS;
 	bool bonded = false;
@@ -216,7 +224,7 @@ struct Crv final : Cartridge, Probe {
 	// Where each lane's walk stands along me under a PHASE turn that parts it
 	// from the light, for the halo; below nought where it does not stand
 	// here, or stands on the light itself.
-	float haloWork[MAX_LANES] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
+	float haloWork[MAX_LANES];
 	std::atomic<float> haloNow[MAX_LANES];
 
 	/** A fresh CRV falls from ten to minus ten, straight: an envelope the
@@ -251,10 +259,12 @@ struct Crv final : Cartridge, Probe {
 		cv.bind(inputs[IN_INPUT]);
 		configSwitch(OUT_VARIANT_PARAM, 0.f, STEP_OUTS - 1, STEP_OUT, "Output variant", {"OUT", "TRG"});
 		stepJacks(OUT_OUTPUT, OUT_VARIANT_PARAM);
+		configGate(GATE_PARAM);
 		configSwitch(IN_VARIANT_PARAM, 0.f, STEP_INS - 1, STEP_SET, "Input variant", {"SET", "JUMP"});
 		stepIns(IN_VARIANT_PARAM);
 		configOutput(OUT_OUTPUT, "Curve");
 		for (int i = 0; i < MAX_LANES; i++) {
+			haloWork[i] = -1.f;
 			alongNow[i].store(-1.f, std::memory_order_relaxed);
 			haloNow[i].store(-1.f, std::memory_order_relaxed);
 		}
@@ -401,12 +411,12 @@ struct Crv final : Cartridge, Probe {
 		// the whole curve.
 		const float x = reading ? travelOf(cv.get()) : 0.f;
 		// Bonded the jack is the start, whatever the arc has been told.
-		outVolts = sane(volts(reading ? arcAt(arc, x) : p));
+		outVolts = sane(volts(reading ? arcAt(arc, x, &keptFlat) : p));
 		ownAlong = reading ? x : -1.f;
 		nOut = reading ? cv.voices() : 1;
 		outPoly[0] = outVolts;
 		for (int ch = 1; ch < nOut; ch++)
-			outPoly[ch] = sane(volts(arcAt(arc, travelOf(cv.getVoice(ch)))));
+			outPoly[ch] = sane(volts(arcAt(arc, travelOf(cv.getVoice(ch)), &keptFlat)));
 	}
 	float act(Signal& s, int color, int* value) override { return outVolts * 12.f; }
 	void publishJack() override {
@@ -442,23 +452,42 @@ struct Crv final : Cartridge, Probe {
 		std::memcpy(&bits, &x, sizeof bits);
 		const Arc& a = arc;
 		if (!(arcMemoKnown && bits == arcMemoX && a == arcMemo)) {
-			arcMemoV = arcAt(a, x);
+			arcMemoV = arcAt(a, x, &keptFlat);
 			arcMemoX = bits;
 			arcMemo = a;
 			arcMemoKnown = true;
 		}
 		return arcMemoV;
 	}
+	/** The curve at `along`, in semitones: the one place it is sounded.
+	Inline in both callers, or every Seq walking me pays a call a sample. */
+	__attribute__((always_inline)) void semisAt(float along, Sound& o) {
+		const float v = sane(volts(curveAt(along)));
+		o.semis = v * 12.f;
+	}
 	void sound(int sub, const Signal& sig, int col, Sound& o) override {
 		o.takeWindow(winIn);
-		const float v = sane(volts(curveAt(alongIn)));
-		o.semis = v * 12.f;
+		semisAt(alongIn, o);
 		o.note = wholeOf(o.semis);
 	}
-	bool voltsAlong(float along, float& v) const override {
-		v = sane(volts(arcAt(arc, along)));
+	bool soundAlong(float along, Sound& o) override {
+		semisAt(clamp(along, 0.f, 1.f), o);
 		return true;
 	}
+	bool straightAlong(StraightLine& line) const override {
+		if (arc.spline ? arc.c > TAUT : arc.k > 0.f)
+			return false;
+		line.a = arc.a;
+		line.b = arc.b;
+		line.lo = lo;
+		line.hi = hi;
+		return true;
+	}
+	bool voltsAlong(float along, float& v) const override {
+		v = sane(volts(arcAt(arc, along, &keptFlat)));
+		return true;
+	}
+	mutable KeptFlat keptFlat; // the arc's slack constants, for `curveAt` and `voltsAlong`
 	const tree::Node* quantOf() override { return nullptr; }
 	int litSemis(int sub) override { return wholeOf(outVolts * 12.f); }
 	void take(int sub, const Taken& t) override {
@@ -487,6 +516,7 @@ struct Crv final : Cartridge, Probe {
 	bool goneLink = false, goneType = false, goneIn = false, goneOutJ = false;
 	bool published() override {
 		bool any = Member::published();
+		laneStill = !any;
 		any |= moved(goneP, p);
 		any |= moved(goneE, e);
 		any |= moved(goneC, c);
@@ -515,21 +545,28 @@ struct Crv final : Cartridge, Probe {
 		prevBNow.store(prevB, std::memory_order_relaxed);
 		ownAlongNow.store(ownAlong, std::memory_order_relaxed);
 		shapeNow.store(cSet, std::memory_order_relaxed);
-		for (int i = 0; i < nlanes && i < MAX_LANES; i++)
-			alongNow[i].store(laneLit[i] ? alongWork[i] : -1.f, std::memory_order_relaxed);
+		// Every lane dealt, and every lane a publish before this one showed
+		// that a parse has since taken away, put out: what stands past my
+		// lanes is then the same whichever wake last published, a publish
+		// left to a later wake being the same publish (`lanesShown`).
+		const int shown = std::min(std::max(nlanes, lanesShown), (int)MAX_LANES);
+		for (int i = 0; i < shown; i++)
+			alongNow[i].store(i < nlanes && laneLit[i] ? alongWork[i] : -1.f, std::memory_order_relaxed);
 		// The halo, where the walk stands apart from the light: nothing
 		// where the two coincide, which with no turn they always do.
-		for (int i = 0; i < nlanes && i < MAX_LANES; i++) {
-			const bool apart = laneBase[i] && haloWork[i] >= 0.f && !(laneLit[i] && haloWork[i] == alongWork[i]);
+		for (int i = 0; i < shown; i++) {
+			const bool apart = i < nlanes && laneBase[i] && haloWork[i] >= 0.f && !(laneLit[i] && haloWork[i] == alongWork[i]);
 			haloNow[i].store(apart ? haloWork[i] : -1.f, std::memory_order_relaxed);
 		}
+		lanesShown = nlanes;
 	}
+	int lanesShown = 0; // the lanes the last publish showed (`publishReads`)
 	/** The lights my screen shows, nought to one along me: where each Seq
 	standing on me is, or alone where IN reads me. */
 	int lightsNow(float* along, NVGcolor* cols) {
 		int n = 0;
 		const uint64_t q = relaxed(lanesPacked);
-		const int lanes = std::min((int)(q & 0xf), MAX_LANES);
+		const int lanes = std::min((int)(q & 0xf), MAX_DRAWN_LANES);
 		// A lane is lit by its own place along me, which is below nought
 		// while it is not: the lit bits are published apart from the places,
 		// and a frame read between the two would take a lane just gone out as
@@ -555,7 +592,7 @@ struct Crv final : Cartridge, Probe {
 	int halosNow(float* along, int* cols) {
 		int n = 0;
 		const uint64_t q = relaxed(lanesPacked);
-		const int lanes = std::min((int)(q & 0xf), MAX_LANES);
+		const int lanes = std::min((int)(q & 0xf), MAX_DRAWN_LANES);
 		for (int i = 0; i < lanes; i++) {
 			const float a = relaxed(haloNow[i]);
 			if (a >= 0.f) {
@@ -806,7 +843,7 @@ struct CrvPanel : Panel {
 		drawPlate(args, this, "CRV", mm2px(ARC_Y), mm2px(ARC_H), outs.flash.word, outs.flash.weight());
 		drawCaption(args.vg, CX, seqCapY(4), "SHAPE", INK);
 		drawCaption(args.vg, CX, IN_CAP_Y, outs.inWord(), INK);
-		drawOutBlock(args.vg, BLOCK_Y, BLOCK_H);
+		drawOutBlock(args.vg, BLOCK_Y, BLOCK_H, outs.tabs());
 		drawCaption(args.vg, CX, FOOT_CAP_Y, outs.word(), PALE);
 	}
 };

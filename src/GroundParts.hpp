@@ -304,7 +304,7 @@ is already on the screen as part of one wider shape. And when nobody has marked
 a module this frame (its run's painter scrolled out of view and Rack never drew
 it), the panel and the parts paint themselves alone. Nothing is predicted: a
 member finds out by looking. */
-enum GroundJob { PLATE_JOB, PARTS_JOB, BRACKET_JOB, TILE_JOB, LIT_JOB, CURVE_JOB };
+enum GroundJob { PLATE_JOB, PARTS_JOB, BRACKET_JOB, TILE_JOB, LIT_JOB, CURVE_JOB, RESET_JOB, NO_AUDIO_JOB };
 /** True while the static picture is being painted into a tile: a panel
 asked to draw then puts down its title and captions and no plate, whatever
 the marks say, because the tile has the plate already. */
@@ -394,6 +394,17 @@ inline bool groundPainted(Widget* me, GroundJob job) {
 	std::map<std::pair<const Widget*, int>, double>::iterator it =
 	    marks.find(std::make_pair(owner, (int)job));
 	return it != marks.end() && it->second == groundFrame();
+}
+/** Whether `me` paints the run's `job` this frame: true for the first member
+Rack draws, which marks the whole run so the rest stand down. Never a member
+named in advance, since Rack draws no module outside the view and a run's
+first member scrolled away would leave the job unpainted. */
+inline bool paintsForRun(Widget* me, const std::vector<ModuleWidget*>& run, GroundJob job) {
+	if (groundPainted(me, job))
+		return false;
+	for (ModuleWidget* m : run)
+		markGroundPainted(m, job);
+	return true;
 }
 
 /** A panel, the face of a module and static: the plate, the title, the

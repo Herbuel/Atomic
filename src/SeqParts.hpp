@@ -199,7 +199,10 @@ struct SeqPanel : Panel {
 		// arrows round it the user's choice (`Seq::PulseJack`).
 		drawCaption(vg, CX, seqCapY(1), "CLK", INK);
 		drawCaption(vg, CX, seqCapY(2), rateJackCaption(module && rateFreeOf(module, module->rateSet())), INK);
-		drawCaption(vg, CX, seqCapY(3), "RESET", INK);
+		// RESET by what it does (`Seq::retipMode`): under a Clock in hertz
+		// SYNC, step one at once, a hard sync; elsewhere RESET, step one on
+		// the next pulse.
+		drawCaption(vg, CX, seqCapY(3), module && relaxed(module->hertzNow) ? "SYNC" : "RESET", INK);
 		drawCaption(vg, CX, seqCapY(4), "PHASE", INK);
 		// The jack is named by what the Seq walks. REC over CVs, CRVs and Trgs, not IN: what
 		// goes in it is written into the step the playhead stands on, and IN
@@ -224,6 +227,10 @@ struct SeqPanel : Panel {
 			tabs.push_back(SEQ_BLEP_TAB);
 		if (!module || module->overShown())
 			tabs.push_back(SEQ_OVER_TAB);
+		// The pulse jack's gate pie, EOC, STEP and TIE being triggers, while
+		// a step is known (`addGatePie`).
+		if (!module || module->stepKnownShown())
+			tabs.push_back(gatePieTab(SEQ_BLOCK_Y));
 		drawOutBlock(vg, SEQ_BLOCK_Y, SEQ_BLOCK_H, tabs);
 		drawCaption(vg, CX, seqCapY(5), Seq::pulseWord(module ? module->pulseJack() : Seq::PULSE_EOC), PALE);
 		// The jack says what it carries: one channel, or several. Over Trgs,
@@ -428,7 +435,7 @@ struct StepParam : VerticalDragParam {
 		m->holdPos.store(holdFrom, std::memory_order_relaxed);
 		m->holding.store(true, std::memory_order_relaxed);
 		m->wake();
-		if (settings::knobMode <= settings::KNOB_MODE_LINEAR)
+		if (pointerLocks())
 			APP->window->cursorLock();
 	}
 	void strokeMove(const DragMoveEvent& e) override {
@@ -455,7 +462,7 @@ struct StepParam : VerticalDragParam {
 		Seq* m = seq();
 		if (e.button != GLFW_MOUSE_BUTTON_LEFT || !m || !relaxed(m->holding))
 			return;
-		if (settings::knobMode <= settings::KNOB_MODE_LINEAR)
+		if (pointerLocks())
 			APP->window->cursorUnlock();
 		// Let go elsewhere: a jump there. Let go where the second press of a
 		// double click was: a restart. A click alone: nothing. Said before
@@ -672,6 +679,11 @@ struct SeqWidget : MemberWidget {
 		    "EOC a trigger as each cycle begins; STEP one on every step; TIE one on every step that changes the voltage, so a "
 		    "repeated note is tied.",
 		    &G_VARIANT_SEQS);
+		// Its gate pie on the block's top right corner, over the pulse
+		// jack, after the arrows so it takes the hand where their strip
+		// reaches it; in the Seq's colour, as the slew.
+		addGatePie(this, module, Seq::GATE_PARAM, gatePieTab(SEQ_BLOCK_Y), []() { return true; }, G_GATE_SEQS,
+		           [module]() { return playColor(module ? module->shownColor() : 0); });
 		addOutput(createOutputCentered<OutPort>(mm2px(Vec(CX, SEQ_OUT2_Y)), module, Seq::CV_OUTPUT));
 		// The slew, a lamp on the block's right edge beside OUT, lit while
 		// it is on, there only where it acts (`Seq::slewShown`): over CVs

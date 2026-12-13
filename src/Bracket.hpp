@@ -8,6 +8,7 @@
 #ifdef ATOMIC_DEV
 #include "Follow.hpp" // the tools followed, the dev form's alone
 #endif
+#include <cctype>
 #include <map>
 #include <vector>
 
@@ -272,11 +273,9 @@ struct Bracket : OpaqueWidget, StaticPart {
 		float x0, w;
 		if (!dev().bracket || !rigSpan(panel(), x0, w))
 			return;
-		if (groundPainted(panel(), BRACKET_JOB))
+		const std::vector<ModuleWidget*>* run = runOf(panel());
+		if (run ? !paintsForRun(panel(), *run, BRACKET_JOB) : groundPainted(panel(), BRACKET_JOB))
 			return; // a member drawn before us has bracketed the rig this frame
-		if (const std::vector<ModuleWidget*>* run = runOf(panel()))
-			for (ModuleWidget* m : *run)
-				markGroundPainted(m, BRACKET_JOB);
 		NVGcontext* vg = args.vg;
 		nvgSave(vg);
 		nvgResetScissor(vg); // the bracket is the rig's, not this panel's
@@ -376,6 +375,9 @@ inline const ModuleWidget*& hintBracketFront() {
 	static const ModuleWidget* front = nullptr;
 	return front;
 }
+struct BracketWarning;
+inline const BracketWarning* warningOf(ModuleWidget* front); // below
+
 /** Whether the bracket of the run `front` leads is in its hint state. */
 inline bool hintState(const ModuleWidget* front) {
 	return front && hintBracketFront() == front;
@@ -550,9 +552,10 @@ struct BracketReset : Widget, HintSource {
 		Widget::onButton(e);
 	}
 	/** Whether the word is up this frame, painting its own patch of bracket over
-	the name: on the first of a run that holds anything to reset, while the
-	rig is off the line, the word hovered, or a press is being answered.
-	`lit` the hover, any member's, `o` off the line, `pf` the press's flash. */
+	the name: on a run that holds anything to reset, while the rig is off the
+	line, the word hovered, or a press is being answered. Any member answers
+	alike. `lit` the hover, any member's, `o` off the line, `pf` the press's
+	flash. */
 	bool speaking(bool& lit, bool& o, float& pf) {
 		lit = o = false;
 		pf = 0.f;
@@ -560,7 +563,7 @@ struct BracketReset : Widget, HintSource {
 			return false;
 		ModuleWidget* mw = panel();
 		const std::vector<ModuleWidget*>* run = mw ? runOf(mw) : nullptr;
-		if (!run || run->size() < 2 || run->front() != mw)
+		if (!run || run->size() < 2)
 			return false;
 		double pressed = -1e9;
 		for (BracketReset* rs : met())
@@ -572,6 +575,10 @@ struct BracketReset : Widget, HintSource {
 		// A press answers with a flash of its own, the word bright and
 		// glowing and fading back over a moment, in line or not.
 		pf = pressFlash(pressed, PRESS_FLASH);
+		// The bracket's warning has the name's place while it is up: the
+		// breath and the flash of a fall stand down, a hover or a press not.
+		if (!lit && pf <= 0.f && !hintState(run->front()) && warningOf(run->front()))
+			return false;
 		return o || lit || pf > 0.f;
 	}
 	bool speaking() {
@@ -585,8 +592,10 @@ struct BracketReset : Widget, HintSource {
 		if (layer != 1 || !speaking(lit, o, pf))
 			return;
 		ModuleWidget* mw = panel();
-		// The hover is any member's; the first of the run draws it, and its
-		// own flash.
+		// The hover is any member's; the first member drawn draws it, and
+		// its own flash.
+		if (!paintsForRun(this, *runOf(mw), RESET_JOB))
+			return;
 		const float fl = trace::recording() ? 0.f : std::max(o && !lit ? flash() : 0.f, pf);
 		float x0, w, left, right;
 		if (!rigSpan(mw, x0, w) || !place(left, right))
@@ -646,14 +655,15 @@ struct BracketReset : Widget, HintSource {
 /** NO AUDIO on the bracket while the engine stands still (`engineSilent`), in
 place of the bracket's name, once a run, bright red and bold, since a dim word in
 the bracket's own grey does not catch the eye: the screens are not broken, the engine is not running. Gone the frame the engine steps
-again. Drawn by the first of the run, over RESET's breath if that is up. */
+again. Drawn by the first member of the run drawn, over RESET's breath if that
+is up, which the same member draws. */
 struct BracketNoAudio : TransparentWidget, Unpowered {
 	void drawLayer(const DrawArgs& args, int layer) override {
 		if (layer != 1 || !engineSilent())
 			return;
 		ModuleWidget* mw = dynamic_cast<ModuleWidget*>(getParent());
 		const std::vector<ModuleWidget*>* run = mw ? runOf(mw) : nullptr;
-		if (!run || run->size() < 2 || run->front() != mw)
+		if (!run || run->size() < 2 || !paintsForRun(this, *run, NO_AUDIO_JOB))
 			return;
 		float x0, w;
 		if (!rigSpan(mw, x0, w))
@@ -855,6 +865,52 @@ inline void setAlongBlock(ModuleWidget* mine, T* me, int param, float v, bool bl
 	g.push(name);
 }
 
+/** Where a pulse jack's gate pie stands, the one rule for every pulse jack:
+on the top corner of the block its jack opens, the block opening at
+`blockY`, as the ATN's clamp stands (`cornerTab`), on the right (`side` 1)
+or, where the right corner is another lamp's (the ATN's clamp), the left.
+Above the jack's ring, so the variant arrows beside the jack keep the edge
+level with it; where their strip reaches into the pie's box the pie, added
+after them, takes the hand. */
+inline EdgeTab gatePieTab(float blockY, int side = 1) {
+	EdgeTab t = cornerTab(blockY, side);
+	t.pie = true;
+	return t;
+}
+
+/** `mod`'s gate pie, param `param`, on the top corner of the block opening
+at `blockY` (`gatePieTab`), shown while `shown` says the jack puts out
+triggers and a step they are a share of is known (`Member::stepKnownShown`),
+the one rule for every pie, so no module adds its own: a value alone (`EdgeLampParam`), its rim the share of the step,
+shift on the tenths, and the same length on every module of its kind
+touching it (`touchingOf`, the walk `setAlongBlock` takes for a jack's
+variant), in the stroke's one undo: with `cmd` held, or, where `cmdAlone`,
+unless `cmd` is held, a step's pie being set on its whole block as its
+variant arrows set it. A double click's reset reaches the same modules. The
+panel draws its tab (`drawOutBlock`) wherever it is shown. */
+template <class T>
+inline EdgeLampParam* addGatePie(ModuleWidget* w, T* mod, int param, EdgeTab tab, std::function<bool()> shown,
+                                 const Gesture& cmd, std::function<NVGcolor()> colorOf, bool cmdAlone = false) {
+	EdgeLampParam* e =
+	    addEdgeLamp(w, mod, param, -1, tab, [mod, shown]() { return mod->stepKnownShown() && shown(); }, colorOf);
+	e->tenths = &G_GATE_TENTHS;
+	e->tenthsBy = GATE_TENTH;
+	e->strokeGain = PIE_STROKE_GAIN;
+	e->gainOff = &G_GATE_TENTHS;
+	e->fromDefault = GATE_FULL / 2; // a double click on the trigger, a half-step gate
+	e->bitten = true;
+	(cmdAlone ? e->aloneBy : e->gangBy) = &cmd;
+	e->fillOf = [mod, param]() { return mod->params[param].getValue() / (float)GATE_FULL; };
+	e->gang = [w, mod, param](GestureChanges& g, float v) {
+		for (T* m : touchingOf(w, mod))
+			if (m != mod && m->paramQuantities[param]) {
+				g.note(m, param);
+				m->paramQuantities[param]->setValue(v);
+			}
+	};
+	return e;
+}
+
 /** A step's jacks' variants, a CV's, a CRV's, a TRG's, a QNT's and an ATN's
 alike: the arrows round its OUT and round its IN, on offer while a Seq steps
 the module, the title saying the word of the variant just set for a moment
@@ -868,6 +924,22 @@ struct StepArrows {
 	ModeFlash flash;
 	Cartridge* m = nullptr;
 	int inWas = -1;
+	/** The gate pie on the top corner of OUT's block (`addGatePie`), shown
+	while OUT puts out triggers: under TRG, or whenever `pieWhen`, set before
+	`add`, says so (a TRG's own pulses). Every step's OUT stands at the foot,
+	in the block opening at `BLOCK_Y`; the pie on its right corner, or on
+	the left where `pieSide`, set before `add`, says the right is another
+	lamp's (the ATN's clamp). */
+	EdgeLampParam* pie = nullptr;
+	std::function<bool()> pieWhen;
+	int pieSide = 1;
+	bool pieOn() const { return pie && pie->visible; }
+	/** The tab the panel draws for the pie, with any of its own. */
+	std::vector<EdgeTab> tabs(std::vector<EdgeTab> own = {}) const {
+		if (pieOn())
+			own.push_back(gatePieTab(BLOCK_Y, pieSide));
+		return own;
+	}
 	static const char* outWordOf(int v) {
 		static const char* const words[STEP_OUTS] = {"OUT", "TRG"};
 		return words[clamp(v, 0, STEP_OUTS - 1)];
@@ -882,8 +954,8 @@ struct StepArrows {
 	/** IN's caption: IN as ever, JUMP while a trigger there jumps. */
 	const char* inWord() const { return m && m->stepInShown() == STEP_JUMP ? inWordOf(STEP_JUMP) : "IN"; }
 	uint64_t version() const {
-		return (flash.stamp() * STEP_OUTS + (uint64_t)(m ? m->stepOutShown() : STEP_OUT)) * STEP_INS +
-		       (uint64_t)(m ? m->stepInShown() : STEP_SET);
+		return ((flash.stamp() * STEP_OUTS + (uint64_t)(m ? m->stepOutShown() : STEP_OUT)) * STEP_INS +
+		        (uint64_t)(m ? m->stepInShown() : STEP_SET)) * 2 + (pieOn() ? 1 : 0);
 	}
 	template <class T>
 	void add(ModuleWidget* w, T* mod, Vec out, Vec in, const char* title) {
@@ -905,6 +977,13 @@ struct StepArrows {
 				    setAlongBlock(w, mod, mod->stepInParam, (float)to, !one, std::string(title) + " in variant: " + inWordOf(to));
 		    },
 		    "Every step of the block: SET the cable sets the step; JUMP a trigger sends the SEQ's playhead there, a poly cable's channel n playhead n.", &G_VARIANT_ONE);
+		if (mod && mod->gatePie >= 0) {
+			std::function<bool()> when = pieWhen;
+			pie = addGatePie(w, mod, mod->gatePie, gatePieTab(BLOCK_Y, pieSide),
+			                 [mod, when]() { return mod->stepOutShown() != STEP_OUT || (when && when()); }, G_GATE_ONE,
+			                 []() { return SCHEME_YELLOW; }, true);
+			pie->inBrowser = false;
+		}
 	}
 	void step(Widget* w) {
 		// An older save still owed its steps is mid-load: what they set is
@@ -956,7 +1035,28 @@ inline bool deleteRigAt(ModuleWidget* mw, const event::HoverKey& e); // Swap.hpp
 inline bool duplicateRigAt(ModuleWidget* mw, const event::HoverKey& e); // Swap.hpp
 inline void hintFrame();                                // below
 inline void forgetHint(ModuleWidget* mw);              // below
-inline void appendHelp(ModuleWidget* mw, ui::Menu* menu); // below
+inline void appendHelp(ModuleWidget* mw, ui::Menu* menu);     // below
+inline void appendSettings(ModuleWidget* mw, ui::Menu* menu); // below
+inline void followEco(Member* m, int& seen);              // below
+inline void patchEnded();                                 // below, with the Optimizer
+
+/** Whether the bracket's warning that Smart Rearrangement is off is quieted
+for this patch, and how many of our modules stand in it. Rack gives a plugin
+no name for a patch, so this patch is the stretch while any Atomic module
+stands: a panel counts itself on its first step and uncounts itself when it
+goes, and the last one going (a new patch, any patch opened, Rack's own
+autosave loaded at its start, or every Atomic module deleted) ends the patch
+(`patchEnded`): the quiet ends, so the next Atomic module to come shows the
+warning again, and an Optimizer turned off comes back on. Saved in no
+patch and no preset, so a copy pasted or a rig loaded never carries it. */
+struct SqueezeQuiet {
+	bool on = false;
+	int members = 0;
+};
+inline SqueezeQuiet& squeezeQuiet() {
+	static SqueezeQuiet q;
+	return q;
+}
 inline ModuleWidget* spawnApart(ModuleWidget* mw, Model* model); // Swap.hpp
 
 /** What the rack and the scene carry of ours, one of each however many
@@ -1018,16 +1118,22 @@ struct MemberWidget : ModuleWidget, HintSource {
 	makes the frame a new one: deleted in a step, before the draw of the frame
 	that had already sorted the runs, it would be drawn from the list it had
 	left (found by a test host that draws after every step). */
+	bool counted = false; // in `squeezeQuiet`'s count of our modules standing
 	~MemberWidget() override {
+		if (counted && --squeezeQuiet().members == 0)
+			patchEnded();
 		resetGroundMarks();
 		forgetTips(module);
 		forgetHint(this);
 	}
-	/** Every module's menu ends with Atomic Help, one submenu the same on
-	each, after whatever the module sets for itself. A module adding its own
-	items calls this after them, on every path. */
+	/** Every module's menu ends with two submenus the same on each, Atomic
+	Help and then Atomic Global Settings, below a separator, after whatever the
+	module sets for itself: its own items above the line, the plugin's below
+	it. A module adding its own items calls this after them, on every path. */
 	void appendContextMenu(ui::Menu* menu) override {
+		menu->addChild(new ui::MenuSeparator);
 		appendHelp(this, menu);
+		appendSettings(this, menu);
 	}
 	void onHoverKey(const HoverKeyEvent& e) override {
 		if (deleteRigAt(this, e) || duplicateRigAt(this, e))
@@ -1266,11 +1372,17 @@ struct MemberWidget : ModuleWidget, HintSource {
 		const std::string said = pq ? pq->getLabel() + DARK_TIP : std::string();
 		ownTip.tip ? ownTip.tipKeep(said) : ownTip.tipShow(said);
 	}
+	int ecoSeen = 0; // the plugin's Eco as I last gave it my module (`followEco`)
 	/** Every frame the module names what it is now, in its tooltips, and
 	makes the writes the engine asked for. */
 	void step() override {
+		if (module && !counted) {
+			counted = true;
+			squeezeQuiet().members++;
+		}
 		if (Member* m = dynamic_cast<Member*>(module)) {
 			m->upgradeOlderSave(); // an older save's steps, once (Layouts.hpp)
+			followEco(m, ecoSeen); // the plugin's Eco, never the save's
 			m->retipAll();
 			makeWrites(m);
 		}
@@ -1297,74 +1409,174 @@ as a ticker from the place's left (`HintLine`), and a bonded module's tooltip
 says no gesture. A module standing alone has no bracket, and its title band
 is too small for a line, so the same words go into the hovered part's own
 tooltip, under its value, once the pointer has rested (`hintInTip`,
-Words.hpp), its title band saying nothing. Both can be hidden by a
-plugin-wide switch in Atomic Help, the submenu at the foot of every
-module's menu, for a hand that knows the keys; nothing then says them
-elsewhere. Drawn in the lit layer (`BracketHint`) by one member of
-the rig, the last the rack draws of those the line crosses, so no
-neighbour's lit layer lies over it. */
+Words.hpp), its title band saying nothing. Always on: the hints are the
+one place a hidden gesture is said, so there is no switch to lose them by,
+and the keys a switch for them was once kept under in Atomic.json
+(`hintBracket`, `hintRail`, `hintStrip`) are left there unread. Drawn in the
+lit layer (`BracketHint`) by one member of the rig, the last the rack draws
+of those the line crosses, so no neighbour's lit layer lies over it. */
 
-/** The switch, kept in Atomic.json in Rack's user folder. */
-struct HintSettings {
-	bool bracket = true;
-};
-inline HintSettings& hintSettings() {
-	static HintSettings s;
-	static bool read = false;
-	if (!read) {
-		read = true;
-		if (json_t* j = loadSetting("hintBracket")) {
-			s.bracket = json_is_true(j);
-			json_decref(j);
-		}
-	}
-	return s;
-}
-inline void saveHintSettings() {
-	// hintStrip was the CRV screens' switch, which is gone; hintRail the same
-	// switch under the strip's old name.
-	saveSetting("hintBracket", json_boolean(hintSettings().bracket), {"hintStrip", "hintRail"});
-}
-/** Atomic Help, the one submenu at the foot of every module's menu, the same
-on each, under the module's own items, built here alone. Its first item is
-the plugin's first lesson: a RIG to learn from the factory's rigs, stood
-apart to the right of the rig the menu was opened on (`spawnApart`,
-Swap.hpp), so a rig being built is never touched; a new RIG shows the factory
-(`RigWidget::placeShowing`). On a RIG itself there is nothing to spawn, and
-the item is a line saying where its factory rigs are. Under it, the
-module's own page of the manual (its model's `manualUrl`, kept in the
-panels' mode), each film that teaches it, started at its own chapter
-(`filmsFor`, Manual.cpp, one table of films), the way to the plugin's website (the manifest's `pluginUrl`), then the switch for the
-hints, kept in Rack's user folder rather than in a module: anything
-plugin-wide goes in here and never on one module's menu. The GAP's skin is
-the one exception, chosen where it is seen, on any GAP's own menu, and the
-RIG's folder, being where the RIG loads from, stands beside its loads. */
+/** Atomic Help, the first of the two submenus at the foot of every module's
+menu, the same on each, under the module's own items, built here alone. Its
+first item is the plugin's first lesson: a RIG to learn from the factory's
+rigs, stood apart to the right of the rig the menu was opened on
+(`spawnApart`, Swap.hpp), so a rig being built is never touched; a new RIG
+shows the factory (`RigWidget::placeShowing`). On a RIG itself there is
+nothing to spawn, and the item is a line saying where its factory rigs are.
+Under a separator, the module's own page of the manual (its model's
+`manualUrl`, kept in the panels' mode), each film that teaches it, started at
+its own chapter (`filmsFor`, Manual.cpp, one table of films), then the way to
+the plugin's website (the manifest's `pluginUrl`). */
 inline void appendHelp(ModuleWidget* mw, ui::Menu* menu) {
-	menu->addChild(new ui::MenuSeparator);
 	menu->addChild(createSubmenuItem("Atomic Help", "", whileStanding(mw, [](ModuleWidget* w, ui::Menu* sub) {
 		if (w->model == modelRig)
 			sub->addChild(createMenuLabel("Factory rigs: Load factory rig above, or the factory icon on the screen, then the arrows"));
 		else
 			sub->addChild(createMenuItem("Spawn RIG to learn from factory presets", "",
 			                             whileStanding(w, [](ModuleWidget* o) { spawnApart(o, modelRig); })));
+		sub->addChild(new ui::MenuSeparator);
 		const std::string page = w->model->manualUrl;
 		sub->addChild(createMenuItem(w->model->slug + " in the manual", "", [page] { system::openBrowser(page); }));
 		for (const FilmLink& f : filmsFor(w->model->slug))
 			sub->addChild(createMenuItem("Tutorial: " + f.title, f.from, [f] { system::openBrowser(f.url); }));
 		sub->addChild(createMenuItem("Official website", "", [] { system::openBrowser(pluginInstance->pluginUrl); }));
-		sub->addChild(tipBoolMenuItem(
-		    "Hints on the bracket", "Shows keyboard shortcuts on the Atomic bracket.", [] { return hintSettings().bracket; },
-		    [](bool on) {
-			    hintSettings().bracket = on;
-			    saveHintSettings();
-		    }));
 	})));
+}
+/** The user's mouse sensitivity, one factor for every screen and pie, a
+slider standing first in Atomic Global Settings, its own words saying it is
+the mouse's. */
+// The slider travels in octaves, 1 in its middle, so a quarter of it
+// either way halves or doubles the speed; its number shows the factor.
+struct MouseSensitivityQuantity : Quantity {
+	void setValue(float v) override {
+		mouseSensitivity() = math::clamp(std::exp2(v), MOUSE_SENSITIVITY_LO, MOUSE_SENSITIVITY_HI);
+		saveMouseSensitivity();
+	}
+	float getValue() override { return std::log2(mouseSensitivity()); }
+	float getMinValue() override { return std::log2(MOUSE_SENSITIVITY_LO); }
+	float getMaxValue() override { return std::log2(MOUSE_SENSITIVITY_HI); }
+	float getDefaultValue() override { return 0.f; }
+	float getDisplayValue() override { return mouseSensitivity(); }
+	void setDisplayValue(float d) override {
+		if (d > 0.f)
+			setValue(std::log2(d));
+	}
+	std::string getLabel() override { return "Mouse sensitivity"; }
+	std::string getUnit() override { return "x"; }
+	int getDisplayPrecision() override { return 2; }
+};
+struct MouseSensitivitySlider : ui::Slider {
+	MouseSensitivitySlider() {
+		quantity = new MouseSensitivityQuantity;
+		box.size.x = 220.f;
+	}
+	~MouseSensitivitySlider() { delete quantity; }
+};
+inline void appendMouseSensitivity(ui::Menu* menu) {
+	menu->addChild(new MouseSensitivitySlider);
+}
+
+/** The Optimizer, Eco in the code: in Atomic Global Settings under the mouse's sensitivity,
+the one switch a user has over the engine's trades of exactness for CPU. It
+is the plugin's, not a patch's: set on any module, it holds for every Atomic
+module in every patch, so a rig loaded is played as the machine is set.
+Every module of ours has the item, a RIG and a GAP included; nothing here
+names a module, so a new one has it by being a `MemberWidget`. A build
+without Eco (`ECO_BUILT`) has none at all.
+
+The switch is on unless the user has turned it off, and off lasts for this
+patch alone: it is held in memory and saved nowhere, Rack starts with it on,
+and the end of the patch (`patchEnded`, the same moment the bracket's
+warning comes back) turns it on again, so a switch-off made by accident and
+forgotten never reaches the next patch. The keys an earlier dev build kept
+it under in Atomic.json, `optimizer` and the experimental `eco`, are unread.
+
+The options (Eco.hpp, `ECO_OPTIONS`) are no user's: no menu shows them, and
+they stand at their defaults, held here in memory and saved nowhere. This
+struct is the one place they are set from, `setEcoOpt` for one or
+`setEcoOpts` for the whole word, for a troubleshooting module in the tools
+plugin (tools/, read once a frame by `followTools`, Follow.hpp, as the DEV's
+switches are), which would write what its switches say through them; a
+member takes them up as it takes the switch (`followEco`). `epoch` moves at
+every change, so each member takes it up once and never polls. */
+struct EcoSettings {
+	bool on = true;
+	EcoOpts opts = 0; // each bit an option moved off its default
+	int epoch = 1;
+};
+inline EcoSettings& ecoSettings() {
+	static EcoSettings s;
+	return s;
+}
+/** A member takes the plugin's Optimizer up whenever it has moved, and once
+when it first steps, over whatever a save of it carried. */
+inline void followEco(Member* m, int& seen) {
+	if (!ECO_BUILT || seen == ecoSettings().epoch)
+		return;
+	seen = ecoSettings().epoch;
+	const EcoSettings& s = ecoSettings();
+	for (int o = 0; o < ECO_OPTION_COUNT; o++)
+		m->carryEcoOpt((EcoOpt)o, ((s.opts & ecoBit((EcoOpt)o)) != 0) != ECO_OPTION[o].byDefault);
+	m->carryEco(s.on);
+}
+inline void setEco(bool on) {
+	EcoSettings& s = ecoSettings();
+	if (on == s.on)
+		return;
+	s.on = on;
+	s.epoch++;
+}
+/** This patch is over (`squeezeQuiet`): what was chosen for it alone ends,
+the warning's quiet and an Optimizer turned off. */
+inline void patchEnded() {
+	squeezeQuiet().on = false;
+	setEco(true);
+}
+/** An option's state, its default turned over where its bit is set; and
+setting it, for every member at once, saved nowhere. */
+inline bool ecoOptOf(EcoOpt o) { return ((ecoSettings().opts & ecoBit(o)) != 0) != ECO_OPTION[o].byDefault; }
+inline void setEcoOpts(EcoOpts opts) {
+	EcoSettings& s = ecoSettings();
+	if (opts == s.opts)
+		return;
+	s.opts = opts;
+	s.epoch++;
+}
+inline void setEcoOpt(EcoOpt o, bool on) {
+	const EcoOpts opts = ecoSettings().opts;
+	setEcoOpts(on != ECO_OPTION[o].byDefault ? opts | ecoBit(o) : opts & ~ecoBit(o));
+}
+inline void appendEco(ui::Menu* menu) {
+	if (!ECO_BUILT)
+		return;
+	menu->addChild(tipBoolMenuItem(
+	    "Optimizer",
+	    "Lighter on the CPU, for every Atomic module. Keep it on; off is only for debugging, or if it is suspect, "
+	    "and lasts until the next patch.",
+	    [] { return ecoSettings().on; }, [](bool on) { setEco(on); }));
+}
+/** Atomic Global Settings, the second submenu at the foot of every module's
+menu, the same on each: what holds for every Atomic module at once, saved
+in no module and no patch. The mouse's sensitivity first, then the Optimizer, with
+no line explaining what global means. Anything plugin-wide goes in here and
+never on one module's menu; the GAP's skin is the one exception, chosen
+where it is seen, on any GAP's own menu, and the RIG's folder, being where
+the RIG loads from, stands beside its loads. */
+inline void appendSqueezeQuiet(ui::Menu* menu); // below, with the warning
+inline void appendSettings(ModuleWidget* mw, ui::Menu* menu) {
+	menu->addChild(createSubmenuItem("Atomic Global Settings", "", [](ui::Menu* sub) {
+		appendMouseSensitivity(sub);
+		appendEco(sub);
+		appendSqueezeQuiet(sub);
+	}));
 }
 
 /** The bracket's height and where its line stands: the letters' middle on the
 bracket's middle, clear of the bolts at each end. */
 const float HINT_BRACKET_H = RACK_GRID_WIDTH;
-const float HINT_BRACKET_BASE = HINT_BRACKET_H / 2.f + HintLine::SIZE * 0.36f;
+/** The baseline of letters `size` tall, their middle on the bracket's. */
+inline float hintBracketBase(float size) { return HINT_BRACKET_H / 2.f + size * 0.36f; }
+const float HINT_BRACKET_BASE = hintBracketBase(HintLine::SIZE);
 const float HINT_BRACKET_CLEAR = mm2px(5.08f);
 /** The ground under a line, beyond its ink at each end. */
 const float HINT_PAD = mm2px(1.f);
@@ -1414,11 +1626,56 @@ inline HintNow& hintNow() {
 	static HintNow h;
 	return h;
 }
+/** The warning on the bracket while Rack's View > Smart Rearrangement is off
+(`settings::squeezeModules`): without it a module dropped into a rig does
+not push its neighbours aside, so building a rig fights the hand. It takes
+the name's place while the bracket has nothing else to say: the hint line's
+idle content, laid out and painted by the same `HintLine`, in red, in the
+plugin's heaviest cut (`blockFont`) and a size above the hints'
+(`SQUEEZE_WARNING_SIZE`), on a patch of the bracket's face that hides the
+name and the grip under it. Where the sentence fits it is centred where the
+name stands and never moves; where it does not, WARNING stands still at the
+place's left and the rest runs beside it as the hint line's ticker, still
+for its first seconds and then through and back, so a rig of any size says
+the whole and says first that it is a warning. A line hovered on the rig
+puts the bracket in its hint state and covers it; it is back the frame the
+line goes. RESET under the pointer or answering a press has the name's place
+over it, and its breath stands down while the warning is up; NO AUDIO, the
+louder word, has it too. Rack tells nobody when a setting changes, so the
+idle face reads it as it draws, one bool beside the drawing it does anyway;
+laid out once a frame for each rig while it is up, under the rig's first
+member. */
+const char* const SQUEEZE_WARNING_HEAD = "WARNING:";
+const char* const SQUEEZE_WARNING_REST =
+    "VCV Menu > View > Smart Rearrangement is OFF (recommended ON when using Atomic)";
+const float SQUEEZE_WARNING_SIZE = 7.5f;
+struct BracketWarning {
+	FrameId at;
+	HintPlace place;
+	HintLine line; // the whole sentence where it fits, else WARNING alone
+	HintLine rest; // the rest, ticking beside WARNING, where it does not
+	ModuleWidget* by = nullptr; // which member paints it, as `HintNow::by`
+	double since = 0.0;         // when it went up on this rig, for the ticker
+	/** Seconds since then, nought in a traced frame, as `HintNow::held`. */
+	double held() const { return trace::recording() ? 0.0 : frameNow() - since; }
+	float left() const { return line.left(); }
+	float right() const { return rest.ticking() ? rest.right() : line.right(); }
+};
+inline std::map<const ModuleWidget*, BracketWarning>& bracketWarnings() {
+	static std::map<const ModuleWidget*, BracketWarning> by; // by the run's first member
+	return by;
+}
+inline void forgetWarning(ModuleWidget* mw) {
+	std::map<const ModuleWidget*, BracketWarning>& all = bracketWarnings();
+	for (auto it = all.begin(); it != all.end();)
+		it = it->first == mw || it->second.by == mw ? all.erase(it) : std::next(it);
+}
 inline void forgetHint(ModuleWidget* mw) {
 	if (hintBracketFront() == mw)
 		hintBracketFront() = nullptr;
 	if (hintNow().mw == mw || hintNow().by == mw)
 		hintNow() = HintNow();
+	forgetWarning(mw);
 }
 
 /** The member that paints a line from `x0` to `x1` in `mw`'s pixels: of
@@ -1482,7 +1739,7 @@ inline void hintFrame() {
 	// tooltip says the hint once the pointer has rested (`hintInTip`).
 	float x0, w;
 	if (!rigSpan(mw, x0, w)) {
-		if (hintSettings().bracket && learning())
+		if (learning())
 			hintInTip = hq;
 		return;
 	}
@@ -1496,7 +1753,7 @@ inline void hintFrame() {
 	float cx = pw == mw || pw->isDescendantOf(mw) || !rack
 	               ? pw->getRelativeOffset(pw->box.size.div(2.f), mw).x
 	               : pw->getRelativeOffset(pw->box.size.div(2.f), rack).x - mw->getRelativeOffset(Vec(), rack).x;
-	if (hintSettings().bracket && hintPlaceOf(mw, h.place)) {
+	if (hintPlaceOf(mw, h.place)) {
 		// A fine stroke's readout first, so it is never what does not fit:
 		// on the line of the part it is dragged on, or of the module it is
 		// dragged in, where the widget dragged stands over the part hovered
@@ -1511,6 +1768,54 @@ inline void hintFrame() {
 		// The bracket of the rig the line is up on is in its hint state.
 		hintBracketFront() = runOf(mw)->front();
 	}
+}
+
+/** The warning of the rig `front` leads, in `front`'s pixels, or null. */
+inline const BracketWarning* warningOf(ModuleWidget* front) {
+	if (settings::squeezeModules || squeezeQuiet().on || !front || engineSilent() || !APP->window || !APP->window->vg)
+		return nullptr;
+	std::map<const ModuleWidget*, BracketWarning>& all = bracketWarnings();
+	static uint64_t made = 0;
+	if (made != runsMade()) {
+		made = runsMade();
+		all.clear();
+	}
+	const bool fresh = !all.count(front);
+	BracketWarning& wn = all[front];
+	const FrameId now = frameId();
+	if (now != wn.at) {
+		const double since = fresh ? frameNow() : wn.since;
+		wn = BracketWarning();
+		wn.at = now;
+		wn.since = since;
+		float x0, w;
+		std::shared_ptr<Font> font = blockFont();
+		wn.line.size = wn.rest.size = SQUEEZE_WARNING_SIZE;
+		if (font && rigSpan(front, x0, w) && hintPlaceOf(front, wn.place)) {
+			wn.place.base = hintBracketBase(SQUEEZE_WARNING_SIZE);
+			const BracketName name(x0, w);
+			NVGcontext* vg = APP->window->vg;
+			const std::string whole = std::string(SQUEEZE_WARNING_HEAD) + " " + SQUEEZE_WARNING_REST;
+			wn.line.layout(vg, font, whole, wn.place.lo, wn.place.hi, (name.left + name.right) / 2.f);
+			if (wn.line.ticking()) {
+				// WARNING still at the left, the rest a word's space on.
+				wn.line.layout(vg, font, SQUEEZE_WARNING_HEAD, wn.place.lo, wn.place.hi, wn.place.lo);
+				nvgSave(vg);
+				nvgFontFaceId(vg, font->handle);
+				nvgFontSize(vg, SQUEEZE_WARNING_SIZE);
+				const float space = nvgTextBounds(vg, 0.f, 0.f, "W W", nullptr, nullptr) -
+				                    nvgTextBounds(vg, 0.f, 0.f, "WW", nullptr, nullptr);
+				nvgRestore(vg);
+				const float from = wn.line.right() + space;
+				if (wn.line.pieces && from < wn.place.hi)
+					wn.rest.layout(vg, font, SQUEEZE_WARNING_REST, from, wn.place.hi, from);
+				else // a place too short even for WARNING: the whole runs
+					wn.line.layout(vg, font, whole, wn.place.lo, wn.place.hi, wn.place.lo);
+			}
+			wn.by = hintPainter(front, wn.left() - HINT_PAD, wn.right() + HINT_PAD);
+		}
+	}
+	return wn.by ? &wn : nullptr;
 }
 
 /** The painter of the hint lines, one on every module, in the lit layer:
@@ -1553,6 +1858,35 @@ struct BracketHint : TransparentWidget, Unpowered {
 		nvgFill(vg);
 		nvgRestore(vg);
 	}
+	/** The warning (`warningOf`), by the member chosen to paint it, while no
+	line has the bracket; red in the lit layer as NO AUDIO is, so it stays
+	bright when the room darkens. */
+	void warn(NVGcontext* vg, ModuleWidget* mine) {
+		const std::vector<ModuleWidget*>* run = runOf(mine);
+		if (!run || hintState(run->front()))
+			return;
+		ModuleWidget* front = run->front();
+		const BracketWarning* wn = warningOf(front);
+		if (!wn || wn->by != mine)
+			return;
+		// RESET hovered or answering a press has the name's place.
+		for (Widget* c : front->children)
+			if (BracketReset* rs = castTo<BracketReset>(c)) {
+				bool lit, o;
+				float pf;
+				if (rs->speaking(lit, o, pf) && (lit || pf > 0.f))
+					return;
+			}
+		nvgSave(vg);
+		nvgResetScissor(vg);
+		nvgTranslate(vg, front->box.pos.x - mine->box.pos.x, front->box.pos.y - mine->box.pos.y);
+		std::shared_ptr<Font> bold = blockFont();
+		const double t = wn->held();
+		wn->line.paint(vg, bold, wn->place.base, SCHEME_RED, bracketFace(vg), wn->place.top, wn->place.h, HINT_PAD, t);
+		if (wn->rest.ticking())
+			wn->rest.paint(vg, bold, wn->place.base, SCHEME_RED, bracketFace(vg), wn->place.top, wn->place.h, HINT_PAD, t);
+		nvgRestore(vg);
+	}
 	void drawLayer(const DrawArgs& args, int layer) override {
 		const HintNow& h = hintNow();
 		ModuleWidget* mine = dynamic_cast<ModuleWidget*>(getParent());
@@ -1561,10 +1895,11 @@ struct BracketHint : TransparentWidget, Unpowered {
 		NVGcontext* vg = args.vg;
 		const float room = settings::rackBrightness;
 		cover(vg, mine);
-		if (!h.mw || h.by != mine)
-			return;
 		std::shared_ptr<Font> font = APP->window->uiFont;
 		if (!font)
+			return;
+		warn(vg, mine);
+		if (!h.mw || h.by != mine)
 			return;
 		nvgSave(vg);
 		nvgResetScissor(vg);
@@ -1580,6 +1915,22 @@ inline void addBracketHint(ModuleWidget* w) {
 	BracketHint* r = new BracketHint;
 	r->box.size = w->box.size;
 	w->addChild(r);
+}
+/** The switch that quiets the warning (`squeezeQuiet`), in Atomic Global
+Settings while the warning applies, Smart Rearrangement being off, and
+gone once it is on. It holds for this patch alone, so a user who keeps the
+setting off says so again in every new patch, and one who turned it off by
+accident is told again. */
+// Hidden until a user asks for it: the warning is the one nag, and a way to quiet it waits for a need.
+constexpr bool SQUEEZE_QUIET_OFFERED = false;
+inline void appendSqueezeQuiet(ui::Menu* menu) {
+	if (!SQUEEZE_QUIET_OFFERED || settings::squeezeModules)
+		return;
+	menu->addChild(tipBoolMenuItem(
+	    "Suppress the Smart Rearrangement warning in this patch",
+	    "Hides the red warning on the bracket until a new patch is started or opened. Smart Rearrangement "
+	    "(View menu) is recommended on with Atomic.",
+	    [] { return squeezeQuiet().on; }, [](bool on) { squeezeQuiet().on = on; }));
 }
 
 } // namespace rig

@@ -72,6 +72,7 @@ struct CV final : Cartridge, Probe {
 		OWN_PARAM, // set by hand over a Poly's channel, no face of its own
 		OUT_VARIANT_PARAM, // the OUT jack's variant while a Seq steps me, its arrows' alone
 		IN_VARIANT_PARAM,  // and the IN jack's
+		GATE_PARAM,        // the gate pie over TRG, how long its pulses stand (`configGate`)
 		PARAMS_LEN
 	};
 	enum InputId {
@@ -109,6 +110,7 @@ struct CV final : Cartridge, Probe {
 		retipIn(this, IN_INPUT, {"Value", CV_IN_REPLACES "."});
 		configSwitch(OUT_VARIANT_PARAM, 0.f, STEP_OUTS - 1, STEP_OUT, "Output variant", {"OUT", "TRG"});
 		stepJacks(CV_OUTPUT, OUT_VARIANT_PARAM);
+		configGate(GATE_PARAM);
 		configSwitch(IN_VARIANT_PARAM, 0.f, STEP_INS - 1, STEP_SET, "Input variant", {"SET", "JUMP"});
 		stepIns(IN_VARIANT_PARAM);
 		configOutput(CV_OUTPUT, "Value");
@@ -234,19 +236,16 @@ struct CV final : Cartridge, Probe {
 	the glide standing on the channel while the sample's step, taken before
 	the wake that let the feed go, still saw it live, so the fader it must
 	glide to is asked for here. */
-	bool wantsTick() override {
+	bool busy() override {
 		return valueGlide.moving() ||
 		       (!cv.live() && !kept.owed() && valueGlide.left >= 0 && valueGlide.aim != params[VALUE_PARAM].getValue()) ||
-		       Cartridge::wantsTick();
+		       Cartridge::busy();
 	}
-	bool everySample(const ProcessArgs& args) override {
-		// The base first, which lends the jack to JUMP. A cable plays its own
+	bool sample(const ProcessArgs& args) override {
+		// After the base, which lends the jack to JUMP. A cable plays its own
 		// line; the glide waits on what it played.
-		const bool own = Cartridge::everySample(args);
 		const bool land = landing();
-		const bool glided =
-		    !cv.live() && !kept.owed() && valueGlide.step(params[VALUE_PARAM].getValue(), args.sampleRate, args.frame, land);
-		return own || glided;
+		return !cv.live() && !kept.owed() && valueGlide.step(params[VALUE_PARAM].getValue(), args.sampleRate, args.frame, land);
 	}
 	float playedTravel(float travel) {
 		if (cv.live() || kept.owed()) {
@@ -1101,7 +1100,7 @@ struct CVPanel : Panel {
 	void draw(const DrawArgs& args) override {
 		drawPlate(args, this, "CV", mm2px(SCREEN_Y), mm2px(SCREEN_H), outs.flash.word, outs.flash.weight());
 		drawCaption(args.vg, CX, IN_CAP_Y, outs.inWord(), INK);
-		drawOutBlock(args.vg, BLOCK_Y, BLOCK_H);
+		drawOutBlock(args.vg, BLOCK_Y, BLOCK_H, outs.tabs());
 		drawCaption(args.vg, CX, FOOT_CAP_Y, outs.word(), PALE);
 	}
 };

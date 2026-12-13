@@ -6,6 +6,8 @@
 #include "Manifest.hpp"
 #include "Writer.hpp"
 #include "Layouts.hpp"
+#include "Eco.hpp"
+#include "Words.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -17,7 +19,7 @@
 /** The rig module: the base every member of the family derives from, and
 what the host does with it: the sweep and the tick, the watch tables, the
 topology and wiring epochs, the gate, the faces a node plays and the colour
-ranking. `Pulse`, `JackWatch` and `TrigCounter` are
+ranking. `JackWatch` and `TrigCounter` are
 the small machines a module holds on its jacks. */
 
 namespace rig {
@@ -28,28 +30,6 @@ struct Member;
 Member, so membership is the type and nothing has to be listed. Defined
 under Member. */
 inline bool isFamily(Module* m);
-
-/** A trigger on a jack: `TRIG_VOLTS` for `pulseFrames` (Pulse.hpp), ended by
-everySample. Every pulse the family puts out is this one, so a Trg's button,
-a Seq's TRIG and its trigger over a block of Trgs all have the same shape. */
-struct Pulse {
-	int64_t until = -1;
-	void fire(Output& out, const Module::ProcessArgs& args) { fire(out, args, pulseFrames(args.sampleRate)); }
-	/** And for `frames` samples, shorter where the next may come sooner
-	(`triggerFrames`). */
-	void fire(Output& out, const Module::ProcessArgs& args, int64_t frames) {
-		out.setVoltage(TRIG_VOLTS);
-		until = args.frame + frames;
-	}
-	/** Ends the pulse when its time is up. Returns true on the sample it ends. */
-	bool tick(Output& out, const Module::ProcessArgs& args) {
-		if (until < 0 || args.frame < until)
-			return false;
-		out.setVoltage(0.f);
-		until = -1;
-		return true;
-	}
-};
 
 /** A jack a module keeps a handle on: whether a cable is in it and what it
 carries, asked of the port itself rather than copied out of it. It keeps no
@@ -211,6 +191,27 @@ Engine.cpp); a thread's own, since their rows step on several threads, and
 read only where there is no engine. Minus one, as it starts: every sample
 ends a block. */
 extern thread_local int64_t blockLast;
+/** Eco's prediction's quiet span in seconds, where a headless test sets
+one shorter than `Host::QUIET_SECONDS` so a row of a few thousand samples
+predicts (fuzz.cpp, `JCRACK_FUZZ_PREDICT`); minus one, as it starts: the
+span the plugin keeps. A thread's own, as `blockLast` is. */
+extern thread_local double predictQuiet;
+/** Eco's lean predicted path off (`Member::leanNow`), where the sim holds
+a rig taking it against one that does not (sim/ecopredict.hpp); false, as
+it starts. A thread's own, as `blockLast` is. */
+extern thread_local bool leanOff;
+/** The samples the lean path stood in for a SEQ's own tick on this thread,
+for the sim: kept off the member, so a member's bytes are the same whichever
+path a sample took (the late invariant, sim/fuzz.cpp). */
+extern thread_local long long leanTicked;
+/** The samples a host slept through on this thread (`Host::dozes`), for
+the sim, kept off the host as `leanTicked` is off the member. */
+extern thread_local long long dozed;
+/** And the members' own samples (`Member::everySample`) its hosts asked. */
+extern thread_local long long ticked;
+/** The frames a SEQ's voice played from Eco's ring table on this thread
+(`Seq::ecoRingFrame`), for the sim. */
+extern thread_local long long ringPlayed;
 #endif
 
 /** What only the host of a rig holds: the rig it computes, re-derived when
@@ -221,7 +222,10 @@ sample is `sample` (Engine.cpp). */
 struct Host {
 	bool ran = false;       // computed at least once
 	int64_t wokeAt = -2;    // the frame of the last wake, for a wake on the sample after it (`late`)
+	int64_t blockFrom = 0, blockTo = 0; // the engine's block last asked, its frames from and to (`blockEnds`)
+	bool blockEnds(int64_t frame);
 	bool looksOwed = false; // the last wake was late: its nodes owe the screens a look
+	bool coastHeld = false; // a wake asked to coast and could not: not asked again until one that publishes
 	bool fineStale = true;  // a node's `fine` has moved since the fine group was worked out (`tree::evaluate` says so)
 	std::vector<Member*> members;
 	std::vector<tree::Node*> nodes;
@@ -238,6 +242,12 @@ struct Host {
 	std::vector<Watch> jacks;          // every channel of every connected input
 	std::vector<Watch> knobs;          // every param that is a setting
 	std::vector<Watch> buttons;        // and every one that is a momentary button
+	// The settings a subscriber's rest stands on (`Member::restsOn`), looked
+	// at every sample for the one thing: a member at rest is asked on the
+	// sample one moves. Every one is in `knobs` too, and nothing is stirred
+	// from here, so a member that is not at rest hears its settings exactly
+	// as it did, itself or by the control period's sweep.
+	std::vector<Watch> rests;
 	std::vector<ChanWatch> counts;     // every empty input's channel count, swept with the params
 	std::vector<ChanWatch> liveCounts; // and every cabled one's, swept every sample
 	std::vector<Member*> stirs;     // the members the sweep marked this sample
@@ -245,6 +255,8 @@ struct Host {
 	uint32_t knownBell = 0;            // the bell as it stood when the members' flags were last looked at,
 	bool bellKnown = false;            // which a parse forgets: a member may come with a flag another host never took
 	std::vector<Member*> walked;    // the run as `regrouped` last walked it, kept for its capacity
+	std::vector<Member*> driven;    // the members that brought hidden ones (`pushHeads`), mirrored each sample
+	std::vector<Member*> pooled;    // the members that can bring any (`headsMost`), asked each sample whether their count moved
 	tree::FineScratch fine;            // what `fineGroup` works in, sized at bond
 	uint32_t parses = 0;               // times `bond` has run, which a test counts
 	// The RIG my rig is in the molecule of, or none, looked for whenever the
@@ -280,12 +292,70 @@ struct Host {
 	/** The bracket's SYNC: whether the walks stand off the line, told the
 	members when it moves. */
 	void bracketLines(const Module::ProcessArgs& args);
+	/** Eco: on for every member when any carries it (`Member::ecoCarried`),
+	told whenever the bell has rung, which every switch and load rings, and
+	after every parse, which looks at the bell afresh; true where it moved. */
+	bool tellEco();
+	/** Eco's prediction (`ECO_PREDICT`): a rig in it, left alone
+	for `QUIET_SECONDS`, is predicting. Then a run of wakes asked for the
+	ramps alone coasts as a whole, its read Seqs and its Mix with it, the
+	screens handed a look every `DOZE_LOOK` samples rather than every
+	control period, and whenever the engine rests; any touch, a setting
+	swept, a cable, the bell, a reset or a RIG's recall, ends it on the
+	sample it is seen and starts the quiet span again. Everything a predicting sample plays is the
+	engine's own coast, so leaving it is no join at all. */
+	static constexpr double QUIET_SECONDS = 0.25;
+	static constexpr int DOZE_LOOK = 256;
+	int64_t quietFrom = 0;    // the frame of the last touch
+	bool predicting = false;  // as the members were last told (`Member::predictNow`)
+	bool askedNow = false;    // a RIG's ask answered on this sample (`takeAsk`)
+	void predict(const Module::ProcessArgs& args, bool touched);
+	/** Eco's sleep (`ECO_SLEEP`): after a sample that woke nobody, the
+	first frame on which the host has anything of its own to do, its
+	subscribers' rests, the control period's sweep and the lights' look,
+	a comparison owed to the bracket; nought, none. Until then a sample on
+	which nothing the host watches has moved is no sample of the rig's at
+	all (`dozes`), since the whole of one would move nothing. */
+	int64_t dozeUntil = 0;
+	int64_t dozeFrom(const Module::ProcessArgs& args) const;
+	bool dozes(int64_t frame) const;
 };
 
 /** The grey a gatherer's row wears for a Poly's channel replaced on the way,
 a CV taken over by hand or by its own cable, packed as a cable's colour is
 (`gatheredRgb`): mid grey, a colour no cable is given by default. */
 constexpr uint32_t REPLACED_RGB = 0x80808000u;
+
+/** A gate pie's quantity (`Member::configGate`), what its tooltip and the
+bracket's hint line read: at nought the trigger, a millisecond; at full the
+whole step; between, its share of the step. Typed, a number is a percent,
+and the readings themselves read back, so a field opened on one and left as
+it was changes nothing. */
+struct GatePieQuantity : HintQuantity {
+	std::string getDisplayValueString() override {
+		const int p = clamp(wholeOf(getValue()), 0, GATE_FULL);
+		if (p <= 0)
+			return "trigger, " + std::to_string(TRIG_MS) + " ms";
+		if (p >= GATE_FULL)
+			return "the whole step";
+		return std::to_string(p) + "% of the step";
+	}
+	void setDisplayValueString(std::string text) override {
+		const std::string s = string::lowercase(string::trim(text));
+		if (s.rfind("trig", 0) == 0) {
+			setValue(0.f);
+			return;
+		}
+		if (s.find("whole") != std::string::npos) {
+			setValue((float)GATE_FULL);
+			return;
+		}
+		char* end = nullptr;
+		const float v = std::strtof(s.c_str(), &end);
+		if (end != s.c_str() && std::isfinite(v))
+			setValue((float)clamp(wholeOf(v), 0, GATE_FULL));
+	}
+};
 
 /** The base of every module in the rig. A rig is computed once per sample by
 its leftmost non-bypassed member, the host; every other member's process()
@@ -294,6 +364,32 @@ changed: a control moved (looked at every few dozen samples), a tick or
 trigger fell, a member asked for a wake, or the rig was rearranged.
 Otherwise every jack holds its last value. */
 struct Member : Module, JackGlow, tree::Node {
+	/** Where a member stands in memory, coloured. Every module of a kind
+	makes the same allocations in the same order, so a rig of many alike
+	ones lays its objects out a fixed distance apart; where that distance is
+	a multiple of a large power of two, the same field of every member falls
+	in the same few sets of the cache (a way is 16 KB on the machines measured) and they evict one
+	another on every sample. A field a cartridge gained moved a TRG's
+	distance onto 40 KB, two sets for 28 TRGs, and a rig of them ran a third
+	slower for it, with nothing more to do. So each member starts a lead
+	past its block that differs from the last member's, a 128-byte line at a
+	time over 32 steps, and no distance the allocations happen to make can
+	line them all up again. The lead is whole 16-byte steps, so a SIMD lane
+	keeps its alignment, and the block's own address is kept just before the
+	member, for the delete; nothing else ever sees the lead. */
+	static void* operator new(size_t n) {
+		static std::atomic<unsigned> made{0};
+		const unsigned colour = (made.fetch_add(1, std::memory_order_relaxed) * 5u) % 32u;
+		const size_t lead = 16 + 128 * (size_t)colour;
+		char* block = static_cast<char*>(::operator new(n + lead));
+		char* p = block + lead;
+		reinterpret_cast<void**>(p)[-1] = block;
+		return p;
+	}
+	static void operator delete(void* p) {
+		if (p)
+			::operator delete(static_cast<void**>(p)[-1]);
+	}
 	/** Something outside asks for a wake. Written through `wake` alone, which
 	rings the bell the host listens for (`rung`); a store made beside it would
 	wait for somebody else's ring. */
@@ -323,6 +419,50 @@ struct Member : Module, JackGlow, tree::Node {
 	static constexpr int64_t NEVER_STARTED = INT64_MIN;
 	std::atomic<int64_t> startedAt{NEVER_STARTED};
 
+	/** Eco, the one switch that trades precision for CPU: whether I carry
+	it, set from the plugin's Optimizer on every member alike (`followEco`,
+	Bracket.hpp) and, where no panel stands, by an older save's `"eco"`
+	key, which no save writes any more. My rig is
+	in Eco when any of its members carries it, so a module joining it, or a
+	save where only some members carry the key, plays as the rig does.
+	Written by the UI, read by my rig's host whenever the bell rings
+	(`Host::tellEco`). */
+	std::atomic<bool> ecoCarried{false};
+	/** My rig's Eco as its host last told it, a plain field written and read
+	on my rig's thread alone; false at compile time in a build without Eco
+	(`ECO_BUILT`). */
+	bool eco() const { return ECO_BUILT && ecoRig; }
+	bool ecoRig = false;
+	void carryEco(bool on) {
+		ecoCarried.store(on, std::memory_order_relaxed);
+		ring();
+	}
+	/** Eco's options (Eco.hpp, `ECO_OPTIONS`), each switched on its own
+	by the plugin's setting (`EcoSettings`): a bit set is an option moved off its
+	default, so a member that never saw the menu carries none. Carried,
+	saved and told as the switch is (`Host::tellEco`): the rig takes an
+	option off its default where any member carries its bit. */
+	std::atomic<EcoOpts> ecoOptsCarried{0};
+	EcoOpts ecoOptsRig = 0;
+	/** The one question a member's code asks where the exact path and a
+	cheaper one part: my rig in Eco with option `o` on. */
+	bool ecoOn(EcoOpt o) const { return eco() && ((ecoOptsRig & ecoBit(o)) != 0) != ECO_OPTION[o].byDefault; }
+	/** Whether I carry option `o` moved off its default; and setting it on
+	or off, as the menu says it. */
+	bool ecoOptCarried(EcoOpt o) const { return ecoOptsCarried.load(std::memory_order_relaxed) & ecoBit(o); }
+	void carryEcoOpt(EcoOpt o, bool on) {
+		const EcoOpts was = ecoOptsCarried.load(std::memory_order_relaxed);
+		ecoOptsCarried.store(on != ECO_OPTION[o].byDefault ? was | ecoBit(o) : was & ~ecoBit(o), std::memory_order_relaxed);
+		ring();
+	}
+	/** My rig predicting on this sample, as its host tells it
+	(`Host::predict`): a read Seq coasts only then, with its reader. */
+	bool predictNow = false;
+	/** And taking the lean predicted path (`Seq::leanTick`), told with
+	`predictNow`: the same, but where a headless test holds it off
+	(`leanOff`) to compare the two. */
+	bool leanNow = false;
+
 	// ---- Writes the engine wants made to params on the user's behalf.
 	// The engine never writes a param except where the patch itself is
 	// performing on it: a recording (a Seq's REC into a fader or a ring) or a
@@ -338,10 +478,20 @@ struct Member : Module, JackGlow, tree::Node {
 	// over several modules is one drain and one undo. It names it by the
 	// engine's id, never a pointer: a module deleted between the post and
 	// the drain is then a write skipped, not one made into freed memory.
+	// Each write carries its own name, whether a hand made it, and the turn it
+	// follows, so a drain reads them with the writes it took and a post landing
+	// while it copies can lend them neither to this batch nor take them from
+	// it: when they rode beside the ring, a hand's write posted between the
+	// drain's load of the head and its read of the name filed a performed
+	// batch as the hand's step, and the hand's write a frame later as the
+	// performance's.
 	struct ParamWrite {
 		int64_t module;
+		const char* name;
 		int param;
 		float value;
+		int follows;     // the param whose turn it follows, or -1 (`postFollowing`)
+		bool performed;  // the patch made it rather than a hand
 	};
 	// The ring lives on the heap, made when the module is: two thousand
 	// writes inline made every module thirty kilobytes wider and the rig a
@@ -349,10 +499,6 @@ struct Member : Module, JackGlow, tree::Node {
 	static const int WRITES = 2048;
 	std::vector<ParamWrite> writes = std::vector<ParamWrite>(WRITES);
 	std::atomic<uint32_t> writeHead{0}, writeTail{0};
-	std::atomic<const char*> writeName{"change"};
-	/** Whether a write since the last drain was made on a hand's behalf
-	rather than by the patch performing (`postWrite`'s `performed`). */
-	std::atomic<bool> writeHand{false};
 	/** The writes `postWrite` found no room for, counted so a decision lost
 	in a full ring leaves a trace a test and a log can read. Stored by the
 	engine thread alone, as `writeHead` is. */
@@ -364,6 +510,22 @@ struct Member : Module, JackGlow, tree::Node {
 	pushed (`makeWrites`), so a feed coming and going as the patch plays never
 	buries the user's own strokes. */
 	void postWrite(Module* target, int param, float value, const char* name, bool performed = false) {
+		int follows = -1;
+		if (followOpen) {
+			if (!followName)
+				followName = name;
+			if (followName == name)
+				follows = followParam;
+			else
+				followOpen = false;
+		}
+		postWrite(target, param, value, name, performed, follows);
+	}
+	void postWrite(Module* target, int param, float value, const char* name, bool performed, int follows) {
+		if (Member* v = via(); v != this) {
+			v->postWrite(target, param, value, name, performed, follows);
+			return;
+		}
 		const uint32_t h = writeHead.load(std::memory_order_relaxed);
 		const uint32_t t = writeTail.load(std::memory_order_acquire);
 		if (h - t >= (uint32_t)WRITES) {
@@ -372,10 +534,7 @@ struct Member : Module, JackGlow, tree::Node {
 			writesDropped.store(writesDropped.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 			return;
 		}
-		writes[h % WRITES] = ParamWrite{target->id, param, value};
-		writeName.store(name, std::memory_order_relaxed);
-		if (!performed)
-			writeHand.store(true, std::memory_order_relaxed);
+		writes[h % WRITES] = ParamWrite{target->id, name, param, value, follows, performed};
 		writeHead.store(h + 1, std::memory_order_release);
 	}
 	void postWrite(int param, float value, const char* name, bool performed = false) {
@@ -385,9 +544,17 @@ struct Member : Module, JackGlow, tree::Node {
 	turning param `param` of mine, so they join the undo step that turn
 	made while it is the last step and under a second old (`makeWrites`),
 	and one undo takes back the turn and what it caused: a Seq turning
-	poly on, which conforms its Trgs (`Seq::conform`). */
-	std::atomic<int> writesFollow{-1};
-	void postFollowing(int param) { writesFollow.store(param, std::memory_order_relaxed); }
+	poly on, which conforms its Trgs (`Seq::conform`). The writes it names
+	are the ones I post next under one name, the gesture's: each carries the
+	follow in the ring, and the first write under another name ends it. */
+	void postFollowing(int param) {
+		followParam = param;
+		followName = nullptr;
+		followOpen = true;
+	}
+	int followParam = -1;
+	const char* followName = nullptr;
+	bool followOpen = false;
 	/** Whether any write waits: two plain loads, which is what a headless test
 	asks every module every sample before it drains. */
 	bool hasWrites() const {
@@ -396,7 +563,7 @@ struct Member : Module, JackGlow, tree::Node {
 	/** UI thread, or a headless test: the writes since the last drain, in order, and
 	their name; null with nothing waiting. `performed`, where asked, says
 	whether every one of them was the patch performing. */
-	const char* takeWrites(std::vector<ParamWrite>& out, bool* performed = nullptr) {
+	const char* takeWrites(std::vector<ParamWrite>& out, bool* performed = nullptr, int* follows = nullptr) {
 		out.clear();
 		uint32_t t = writeTail.load(std::memory_order_relaxed);
 		const uint32_t h = writeHead.load(std::memory_order_acquire);
@@ -405,10 +572,24 @@ struct Member : Module, JackGlow, tree::Node {
 		for (; t != h; t++)
 			out.push_back(writes[t % WRITES]);
 		writeTail.store(t, std::memory_order_release);
-		const bool hand = writeHand.exchange(false, std::memory_order_relaxed);
+		// The batch is named by its last write, or by its last hand's write
+		// where a hand made any, since it is then a hand's step of undo.
+		const char* name = out.back().name;
+		bool hand = false;
+		int follow = -1;
+		for (const ParamWrite& w : out) {
+			if (!w.performed) {
+				hand = true;
+				name = w.name;
+			}
+			if (w.follows >= 0)
+				follow = w.follows;
+		}
 		if (performed)
 			*performed = !hand;
-		return writeName.load(std::memory_order_relaxed);
+		if (follows)
+			*follows = follow;
+		return name;
 	}
 	bool subscribed = false;      // this module is on its host's tick list
 	bool stirred = false;         // the sweep has already marked it this sample
@@ -471,6 +652,47 @@ struct Member : Module, JackGlow, tree::Node {
 	of CRVs or under a phase. A wake asked for nothing else runs only those
 	readers and what shares a member with them (`tree::fineGroup`). */
 	bool fineTick = false;
+	/** A subscriber's rest: the first frame at which its own state next
+	moves if no jack, param or poke of its own does. Until then it is not
+	asked, and whatever does move one of those asks it on that sample, as a
+	member that never subscribed is asked (`Host::sample`). Said by
+	`everySample` itself as it ends; nought, the default, is asked every
+	sample. A rest is a prediction, so it is made with the predicate the
+	sample's own test uses, walked to the frame, and under the quiet check a
+	resting member is asked anyway and held to having had nothing to say. */
+	int64_t restUntil = 0;
+	/** My gate pie, the param that says how long the pulses I put out stand
+	(`gateFrames`, `GatePie`), -1 where I put out none; set once, where the
+	param is configured. Nought, its default and what a save without it
+	loads, is the trigger every pulse was before the pie. */
+	int gatePie = -1;
+	int gatePercent() const { return gatePie >= 0 ? clamp(wholeOf(params[gatePie].value), 0, GATE_FULL) : GATE_DEFAULT; }
+	/** The pie configured: `id` a whole percent of the step, nought to full,
+	its default the trigger; `cmd`, what command does to its stroke, this
+	step alone (a step's) or every SEQ beside (a SEQ's). */
+	void configGate(int id, const Gesture& cmd = G_GATE_ONE) {
+		gatePie = id;
+		configParam<GatePieQuantity>(id, 0.f, (float)GATE_FULL, (float)GATE_DEFAULT, "Gate length");
+		paramQuantities[id]->snapEnabled = true;
+		retip(paramQuantities[id], {"Gate length", GATE_LESSON, Gestures{&G_GATE_DOUBLE, &G_GATE_DRAG, &G_GATE_TENTHS, &cmd}});
+	}
+	/** Whether a step my pulses are a share of is known, the one predicate
+	the gate pie goes by: a SEQ's own while a Clock or a cable drives it
+	(`clocksSteps`), a step's while a SEQ that knows its step walks it
+	(`Cartridge::stepKnown`), never a module no SEQ walks, a lone TRG
+	pulsing its cable's rises among them. Where none is known every pulse
+	is the trigger whatever the pie holds, and the pie is not shown, its
+	value kept for when one is: a length is never a share of a step nobody
+	can name. Worked out in the wake, published for the pie's shown
+	condition (`addGatePie`), which reads it as `stepKnownShown`. */
+	bool clocksSteps = false;
+	std::atomic<bool> stepKnownNow{false};
+	bool stepKnownShown() const { return stepKnownNow.load(std::memory_order_relaxed); }
+	int64_t tickedAt = -1; // the frame `everySample` last ran on, so no sample asks twice
+	/** Whether my rest stands on param `i`: a setting I read on every sample
+	I am asked, so one that moves while I rest has me asked on that sample
+	(`Host::rests`), where the table would find it on the control period. */
+	virtual bool restsOn(int param) { return false; }
 
 	/** Whether param `i` is worth the table's sweep: every setting is, by
 	default. A module with hundreds of params of which only some are in play,
@@ -572,17 +794,75 @@ struct Member : Module, JackGlow, tree::Node {
 	json_t* toJson() override {
 		json_t* rootJ = Module::toJson();
 		json_object_set_new(rootJ, "layout", json_integer(SAVE_LAYOUT));
+		// Eco is the plugin's setting (`ecoSettings`, Bracket.hpp), saved in
+		// no patch; a save's keys are still read where no panel stands (the
+		// bench, the sim), and a panel's member takes the plugin's over them.
 		return rootJ;
 	}
 	void fromJson(json_t* rootJ) override {
 		json_decref(olderSave);
 		olderSave = layouts::owed(model->slug, rootJ).empty() ? nullptr : json_deep_copy(rootJ);
 		Module::fromJson(rootJ);
+		ecoFromJson(rootJ);
+	}
+	/** Eco read from a save of mine: on where it carries the key, off where
+	it does not, which is every save made with it off and every save made
+	before it was; and its options, each off its default only where the
+	save carries its key saying so (`ECO_OPTIONS`). No save of mine writes
+	them, Eco being the plugin's; an older save may carry them, and where a
+	panel stands its member takes the plugin's over them (`followEco`), so
+	only the bench and the sim, with no panel, play what a save says. */
+	void ecoFromJson(json_t* rootJ) {
+		EcoOpts opts = 0;
+		for (int o = 0; o < ECO_OPTION_COUNT; o++) {
+			json_t* j = json_object_get(rootJ, ECO_OPTION[o].key);
+			if (json_is_boolean(j) && json_is_true(j) != ECO_OPTION[o].byDefault)
+				opts |= ecoBit((EcoOpt)o);
+		}
+		ecoOptsCarried.store(opts, std::memory_order_relaxed);
+		carryEco(json_is_true(json_object_get(rootJ, "eco")));
 	}
 	/** Whether what I save beside my params is a setting, which a RIG with
 	no scenes compares against its rig file: a menu's choice is; a Crv's end as it was drawn, which
 	follows its neighbour, is not. */
 	virtual bool dataIsSetting() { return true; }
+	/** What I save beside my params as one integer, each field in bits of
+	its own, and that save written from it: my data is `settingsJson` of
+	one reading of the key, so a text kept beside a key is that key's, even
+	where a field moves on another thread between two readings. A RIG with
+	no scenes compares my data every frame (`settingsText`), and so writes
+	it again only when the key moves. `NO_SETTINGS_KEY` where I keep none:
+	my data, if any, is written every time. */
+	static constexpr uint64_t NO_SETTINGS_KEY = ~uint64_t(0);
+	virtual uint64_t settingsKey() { return NO_SETTINGS_KEY; }
+	virtual json_t* settingsJson(uint64_t key) { return nullptr; }
+	json_t* dataToJson() override {
+		const uint64_t k = settingsKey();
+		return k == NO_SETTINGS_KEY ? nullptr : settingsJson(k);
+	}
+	/** My data as a RIG compares it with its file (`Rig::settingsData`),
+	kept with the key it was written from. The UI thread's. */
+	const std::string& settingsText() {
+		const uint64_t k = settingsKey();
+		if (k == NO_SETTINGS_KEY || k != settingsTextKey) {
+			settingsTextKept = settingsDump(k == NO_SETTINGS_KEY ? dataToJson() : settingsJson(k));
+			settingsTextKey = k;
+		}
+		return settingsTextKept;
+	}
+	std::string settingsTextKept;
+	uint64_t settingsTextKey = NO_SETTINGS_KEY;
+	/** `dJ` as a RIG compares it, taken: compact, its keys in order, its
+	reals as a rig file writes them; none for none. */
+	static std::string settingsDump(json_t* dJ) {
+		if (!dJ)
+			return std::string();
+		char* text = json_dumps(dJ, JSON_COMPACT | JSON_SORT_KEYS | JSON_REAL_PRECISION(9));
+		json_decref(dJ);
+		std::string out = text ? text : "";
+		free(text);
+		return out;
+	}
 	/** The settings of my menu that belong in a RIG's scene, being part of
 	what the patch sounds like, as BLEP and Oversampling are: a scene holds my params and after them these, in this order (`rig::Scene`).
 	Each is a float to the scene, and either whole, taken from the nearer
@@ -609,11 +889,12 @@ struct Member : Module, JackGlow, tree::Node {
 		wake();
 	}
 	// Randomize, the same way: what Rack's own does is every param's
-	// `randomize`; ours is that, less what `rolled` keeps still.
+	// `randomize`; ours is that, less what `rolled` keeps still and the gate
+	// pie, which is how a pulse is wired and no value to roll.
 	void onRandomize(const RandomizeEvent& e) override {
 		for (size_t p = 0; p < paramQuantities.size(); p++) {
 			engine::ParamQuantity* pq = paramQuantities[p];
-			if (pq && pq->randomizeEnabled && rolled((int)p))
+			if (pq && pq->randomizeEnabled && rolled((int)p) && (int)p != gatePie)
 				pq->randomize();
 		}
 		wake();
@@ -715,6 +996,26 @@ struct Member : Module, JackGlow, tree::Node {
 	period, before it looks at the topology, so a rig and its twin reparse on
 	the same sample whichever of them is stepped first. */
 	virtual bool parseStale() { return false; }
+	/** The member whose ring my writes go through: mine, but for a playhead
+	that is no module of Rack's (`Seq::owner`), whose writes its owner's
+	widget drains. */
+	virtual Member* via() { return this; }
+	/** The hidden members I bring to my rig after me, pushed onto `to`, their
+	count returned; `bonding` where the rig is being made of them. */
+	virtual int pushHeads(std::vector<Member*>& to, bool bonding) { return 0; }
+	/** The most `pushHeads` can push, for the room a bond makes. */
+	virtual int headsMost() { return 0; }
+	/** The hidden members I would bring now are not the ones my rig was
+	bonded with: asked at the head of every sample, before the wake, so the
+	parse that brings them falls on the sample their cable's channels did,
+	the same sample any other parse would take them in. */
+	virtual bool headsStale() { return false; }
+	/** Room in every hidden member I may bring for a rig of `n` (`Node::roomFor`). */
+	virtual void roomForHeads(size_t n) {}
+	/** At the head of each sample, for a member that pushed any: what they
+	hear of my jacks, and my settings on the sample they move. `slow` is
+	the control period. */
+	virtual void mirror(bool slow) {}
 	virtual QuantFace* quantFace() { return nullptr; }
 	virtual const Count* countOut() { return nullptr; }
 	/** Two statements a parent makes to a child that follow the parent's
@@ -779,6 +1080,10 @@ struct Member : Module, JackGlow, tree::Node {
 	/** What a Poly's jack carries, its cable or its bundle, for a Seq
 	arpeggiating it: minus one from anything else. */
 	virtual int jackOut(const float*& v) { return -1; }
+	/** Whether I am a Seq playing a Poly's channels in turn, as my last
+	wake left me, for the row a gatherer to my right gives me: the engine's,
+	read by the gatherer at its wake, after mine. */
+	virtual bool arpeggiates() { return false; }
 	/** The colour channel `c` of that came from: the module a Poly gathered
 	it from, minus one where it is not known. A face, read by an OUT strip
 	holding the Poly through its signal, a parent reading its child. */
@@ -865,6 +1170,13 @@ struct Member : Module, JackGlow, tree::Node {
 	volts the jack carries (a chord's notes, a bar of gates across Trgs), and
 	how many; minus one from a module a Poly never bundles. */
 	virtual int channelsOut(float* v) { return -1; }
+	/** Every voice I give a gatherer, asked only where `channelsOut` gave a
+	cable's full sixteen: as many as I have, past the sixteen a cable carries,
+	written into `v` up to `most` (which is never fewer than sixteen), and how
+	many in all. A gatherer's rows are its own, a Mix's sixty-four, so one
+	Seq of eighteen voices sums as six Seqs side by side do while its OUT
+	stops at sixteen. Nothing past the sixteen already written, mine. */
+	virtual int voicesOut(float* v, int most) { return PORT_MAX_CHANNELS; }
 	/** What I am to a gatherer that takes me: my row's `gives`, and none
 	for a stub with no row. A Seq wears what it walks (`walked`). */
 	virtual manifest::Face face() const {
@@ -1049,6 +1361,10 @@ struct TrigCounter {
 	/** The time an edge stood at, in frames: its frame's end less the part
 	after it, so a time and a frame meet as a Clock's ticks do (`Count::after`). */
 	double timeOf(int64_t frame, double part) const { return (double)frame + 1.0 - part; }
+	/** Whether `watch` on an empty jack would find nothing to clear. */
+	bool cleared() const {
+		return edges == 0 && lastFrame == -1 && period == 0 && fine == 0.0 && !measured && !skipGap && was == 0.f;
+	}
 	bool watch(Input& in, int64_t frame) {
 		if (!in.isConnected()) {
 			edges = 0;

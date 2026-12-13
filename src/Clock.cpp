@@ -57,6 +57,62 @@ struct FreqQuantity : HintQuantity {
 	void randomize() override;
 };
 
+/** What a cable in RUN means, a gate held for as long as the clock should
+run or a short trigger that starts or stops it, as clocks that pulse their
+RUN output on every toggle send. Forced either way by the menu's RUN jack, or
+learned (`AUTO`): a rise runs at once, as a gate's would; a fall inside the
+window says it was a trigger, and run becomes the opposite of what it was
+before the rise; still high at the window's end, a gate, and run follows the
+level. What was heard last is kept and the next rise is taken that way, so
+a source that keeps sending triggers toggles on the rise itself, and a
+source that surprises costs one edge and no more. While triggers rule, the
+run state is the RUN switch (`latch`), flipped on each, so a hand's press and
+a save keep it. A gate source never touches the switch: run is its level on
+every sample, the window's verdict changing nothing. */
+struct RunJack {
+	enum Mode { AUTO, GATE, TOGGLE, MODES };
+	static constexpr double WINDOW_SECONDS = 0.05;
+	bool heardPulse = false;  // AUTO's memory: the last edge told was a trigger
+	bool heard = false;       // the cable has been heard on a sample since it went in
+	bool high = false;        // the cable at the last sample heard
+	bool open = false;        // a rise in AUTO not yet told a trigger or a gate
+	bool before = false;      // whether it ran before that rise
+	int64_t rose = 0;         // the frame of that rise
+	/** Whether a rise toggles, the switch then holding the run state, in
+	mode `m` with a trigger heard last or not. */
+	static bool toggles(int m, bool pulsed) { return m == TOGGLE || (m == AUTO && pulsed); }
+	bool toggles(int m) const { return toggles(m, heardPulse); }
+	/** The cable on frame `f`, `level` above the trigger threshold: hears an
+	edge, flipping `latch` where a rise toggles and putting it back where a
+	trigger turns out to have been a gate. Inside the window the frames are
+	counted, the window a whole number of them at this rate. */
+	void hear(bool level, int64_t f, float sampleRate, int m, bool& latch) {
+		if (level && !high && heard) {
+			before = toggles(m) && latch;
+			rose = f;
+			open = m == AUTO;
+			if (toggles(m))
+				latch = !latch;
+		}
+		else if (open) {
+			const bool inside = f - rose < wholeOf(WINDOW_SECONDS * sampleRate);
+			if (!level || !inside) {
+				open = false;
+				const bool pulse = !level && inside;
+				if (m == AUTO && pulse != heardPulse) {
+					heardPulse = pulse;
+					latch = pulse ? !before : before;
+				}
+			}
+		}
+		high = level;
+		heard = true;
+	}
+	/** The cable pulled: the level the next one stands at when first heard
+	is no edge, a gate standing rather than a rise, and nothing is pending. */
+	void pulled() { heard = high = open = false; }
+};
+
 struct Clock : Member, Probe, RateMode {
 	enum ParamId {
 		MODE_PARAM, // 0 CLK, 1 HZ, the title's arrows' alone
@@ -145,6 +201,7 @@ struct Clock : Member, Probe, RateMode {
 		readNow.store(countedWork, std::memory_order_relaxed);
 		groupColor.store(countedWork ? colorRank % MAX_COLORS : 0, std::memory_order_relaxed);
 		countedShown.store(countedWork, std::memory_order_relaxed);
+		runPulsedNow.store(runJack.heardPulse, std::memory_order_relaxed);
 	}
 
 	/** Run is run, and every Rack user knows it, so it has no lesson in any
@@ -152,18 +209,39 @@ struct Clock : Member, Probe, RateMode {
 	deciding, said as its state where Running or Stopped would be
 	(`restate`), which in hertz it never is, the jack there being PHASE. */
 	void retipRun() {
-		restate(this, RUN_PARAM, !hz() && inputs[RUN_INPUT].isConnected() ? "Set by the RUN jack" : "");
+		const int m = relaxed(runMode);
+		const bool gated = !hz() && inputs[RUN_INPUT].isConnected() && !RunJack::toggles(m, relaxed(runPulsedNow));
+		restate(this, RUN_PARAM, gated ? "Set by the RUN jack" : "");
 		retipParam(this, RUN_PARAM, {"Run", ""});
 		if (!hz())
-			retipIn(this, RUN_INPUT, {"Run", "A gate that takes over the switch: high runs, low stops."});
+			retipIn(this, RUN_INPUT, {"Run", m == RunJack::GATE     ? "A gate that takes over the switch: high runs, low stops."
+			                                 : m == RunJack::TOGGLE ? "Each trigger starts or stops it, as a press of the switch does."
+			                                                        : "A gate runs it while high; a short trigger starts or stops it instead."});
 	}
 
+	/** The menu's RUN jack, Auto, Gate or Toggle, kept with the patch, and
+	what it has heard (`RunJack`). Whether triggers rule is handed the
+	words in my publish, and kept with the patch, so a clock sending
+	triggers reloads in step with the one that sends them. */
+	std::atomic<int> runMode{RunJack::AUTO};
+	RunJack runJack;
+	std::atomic<bool> runPulsedNow{false};
+	/** The menu's Reset on run: RUN switching on is a reset as well, a
+	MIDI Start rather than a Continue, so a piece starts from step one.
+	A fresh CLK has it; a save without the key, every save from before
+	it, loads without it and resumes as it did. */
+	std::atomic<bool> resetOnRun{true};
+	int ranWas = -1; // whether it ran at the last sample it stepped, -1 before the first, which learns
 	/** Whether it runs: the jack when a cable is in, else the latch; in
-	hertz the latch alone, the jack being PHASE. */
-	bool running() {
-		if (!hz() && inputs[RUN_INPUT].isConnected())
-			return inputs[RUN_INPUT].getVoltage() > TRIG_HIGH;
-		return params[RUN_PARAM].getValue() > 0.5f;
+	hertz the latch alone, the jack being PHASE. The engine's, reading what
+	the jack has heard; the words read `runningShown`. */
+	bool running() { return runsWith(runJack.heardPulse); }
+	bool runningShown() { return runsWith(relaxed(runPulsedNow)); }
+	bool runsWith(bool pulsed) {
+		const bool latch = params[RUN_PARAM].getValue() > 0.5f;
+		if (hz() || !inputs[RUN_INPUT].isConnected() || RunJack::toggles(relaxed(runMode), pulsed))
+			return latch;
+		return inputs[RUN_INPUT].getVoltage() > TRIG_HIGH;
 	}
 	/** The RUN light says so, and in BPM the RUN jack, steady: on or off.
 	Written on the sample it moves and not again, which is exact and costs
@@ -412,11 +490,30 @@ struct Clock : Member, Probe, RateMode {
 		else
 			ppqNext = (int64_t)std::ceil(anchorBeats * ppqn);
 	}
-	json_t* dataToJson() override {
+	/** My data's key (`Member::settingsKey`): the pulses per quarter above
+	bit 32, the RUN jack's mode above bit 8, and a bit each for Reset on
+	run, what it has heard, BLEP and the rate's mode. */
+	uint64_t settingsKey() override {
+		return (uint64_t)(uint32_t)relaxed(ppqnSet) << 32 | (uint64_t)(uint8_t)relaxed(runMode) << 8 |
+		       (uint64_t)relaxed(resetOnRun) << 3 | (uint64_t)relaxed(runPulsedNow) << 2 |
+		       (uint64_t)relaxed(blep) << 1 | (uint64_t)rateFreeSet();
+	}
+	json_t* settingsJson(uint64_t key) override {
 		json_t* rootJ = json_object();
-		json_object_set_new(rootJ, "ppqn", json_integer(relaxed(ppqnSet)));
-		json_object_set_new(rootJ, "blep", json_boolean(relaxed(blep)));
-		rateModeToJson(rootJ);
+		json_object_set_new(rootJ, "ppqn", json_integer((int)(uint32_t)(key >> 32)));
+		json_object_set_new(rootJ, "blep", json_boolean(key >> 1 & 1));
+		rateModeToJson(rootJ, key & 1);
+		// Written only where they are not what a save without them loads
+		// as, Auto, a gate heard and RUN resuming, so a save from a gate
+		// source is as it was and a save from before Reset on run resumes.
+		static const char* const runModes[RunJack::MODES] = {"auto", "gate", "toggle"};
+		const int m = (int)(uint8_t)(key >> 8);
+		if (m != RunJack::AUTO)
+			json_object_set_new(rootJ, "runJack", json_string(runModes[m]));
+		if (key >> 2 & 1)
+			json_object_set_new(rootJ, "runHeard", json_string("trigger"));
+		if (key >> 3 & 1)
+			json_object_set_new(rootJ, "resetOnRun", json_true());
 		return rootJ;
 	}
 	void dataFromJson(json_t* rootJ) override {
@@ -427,6 +524,14 @@ struct Clock : Member, Probe, RateMode {
 		json_t* b = json_object_get(rootJ, "blep");
 		blep.store(b && json_boolean_value(b), std::memory_order_relaxed);
 		rateModeFromJson(rootJ);
+		const char* m = json_string_value(json_object_get(rootJ, "runJack"));
+		runMode.store(m && !strcmp(m, "gate") ? RunJack::GATE : m && !strcmp(m, "toggle") ? RunJack::TOGGLE : RunJack::AUTO,
+		              std::memory_order_relaxed);
+		const char* h = json_string_value(json_object_get(rootJ, "runHeard"));
+		runJack.heardPulse = h && !strcmp(h, "trigger");
+		runPulsedNow.store(runJack.heardPulse, std::memory_order_relaxed);
+		resetOnRun.store(json_is_true(json_object_get(rootJ, "resetOnRun")), std::memory_order_relaxed);
+		wake(); // at rest I read the menu's choices when asked, so they ask
 	}
 	/** What a RIG's scene holds of my menu, past my params: the pulses per
 	quarter, BLEP and the division's mode (`RateMode`), all whole. */
@@ -444,10 +549,9 @@ struct Clock : Member, Probe, RateMode {
 		}
 		else if (k == SCENE_BLEP)
 			blep.store(v != 0.f, std::memory_order_relaxed);
-		else if (k == SCENE_FREE) {
+		else if (k == SCENE_FREE)
 			setRateFree(v != 0.f);
-			wake();
-		}
+		wake();
 	}
 	/** Initialize leaves a Clock as one fresh from the browser, its menu's
 	settings too. */
@@ -455,6 +559,10 @@ struct Clock : Member, Probe, RateMode {
 		ppqnSet.store(1, std::memory_order_relaxed);
 		blep.store(false, std::memory_order_relaxed);
 		setRateFree(false);
+		runMode.store(RunJack::AUTO, std::memory_order_relaxed);
+		runJack.heardPulse = false;
+		runPulsedNow.store(false, std::memory_order_relaxed);
+		resetOnRun.store(true, std::memory_order_relaxed);
 		Member::onReset(e);
 	}
 
@@ -518,6 +626,17 @@ struct Clock : Member, Probe, RateMode {
 	a CLK to my left (whose resets an empty RESET takes, `hearLeft`), each up
 	to a GAP, so a tooltip names only the neighbours there are. */
 	std::atomic<bool> seqsRightUi{false}, clockRightUi{false}, clockLeftUi{false};
+	/** Whether my RESET reaches a SEQ: one to my right before the next CLK,
+	or one taking my count, the parse's word, which holds with no widget. */
+	bool resetsSeqs() { return relaxed(seqsRightUi) || relaxed(readNow); }
+	/** My RESET's name by what it does: with SEQs in its reach it is the
+	whole clocked rig's, Reset all, or Sync all in hertz, where it lands at
+	once; alone, the cycle's own Reset, or Sync. */
+	const char* resetName(bool caption) {
+		static const char* const names[2][2][2] = {{{"Reset", "Reset all"}, {"Sync", "Sync all"}},
+		                                           {{"RESET", "R.ALL"}, {"SYNC", "S.ALL"}}};
+		return names[caption][hz()][resetsSeqs()];
+	}
 	/** The colour my readouts and RUN wear, by the scheme (`schemeColor`):
 	my group's while a reader takes my count, else the white bonded with
 	nothing taking my count and no cable leaving, idle but working, and
@@ -785,7 +904,7 @@ struct Clock : Member, Probe, RateMode {
 		// there is one, and an empty RESET's neighbour only while it is empty.
 		// A SEQ taking my count (`readNow`, the parse's word, which holds
 		// with no widget too) stands in my reach too.
-		const bool seqs = relaxed(seqsRightUi) || relaxed(readNow);
+		const bool seqs = resetsSeqs();
 		const bool right = relaxed(clockRightUi);
 		const std::string resetEmpty =
 		    !inputs[RESET_INPUT].isConnected() && relaxed(clockLeftUi) ? " Empty, it resets with the CLK to its left." : "";
@@ -826,12 +945,12 @@ struct Clock : Member, Probe, RateMode {
 			                              : "Restarts the cycle and sends the SEQs to its right back to their first step")
 			                     : "Restarts the cycle") +
 			    (!sync ? "." : seqs ? "; at audio rate it is a sync." : "; at audio rate, a sync.") + resetEmpty;
-			retipIn(this, RESET_INPUT, {"Reset", resetTip.c_str()});
+			retipIn(this, RESET_INPUT, {resetName(false), resetTip.c_str()});
 			// PHASE in's law, then the one surprise in force: stopped, the
 			// jack alone moves the cycle (`phaseOut`), so a ramp drives it;
 			// running with a cable in, a pull leaves the shift where it
 			// stood (`phaseRead`). One of the two, the stopped one first.
-			const bool stopped = !running();
+			const bool stopped = !runningShown();
 			const std::string phaseTip =
 			    std::string(seqs ? "Shifts the cycle and the SEQs it clocks: +10 V is one whole cycle ahead, negative volts move it back."
 			                     : "Shifts the cycle: +10 V is one whole cycle ahead, negative volts move it back.") +
@@ -904,7 +1023,7 @@ struct Clock : Member, Probe, RateMode {
 		    std::string(seqs ? (right ? "Sends the SEQs to its right, up to the next CLK, back to their first step."
 		                              : "Sends the SEQs to its right back to their first step.")
 		                : following ? "The next trigger in CLK starts the beat afresh."
-		                : running() ? "Starts the beat afresh, with a tick at once."
+		                : runningShown() ? "Starts the beat afresh, with a tick at once."
 		                            : "Starts the beat afresh; RUN then begins it with a tick.") +
 		    resetEmpty;
 		retipIn(this, RESET_INPUT, {"Reset", (resetTip[0] == ' ' ? resetTip.substr(1) : resetTip).c_str()});
@@ -916,7 +1035,7 @@ struct Clock : Member, Probe, RateMode {
 	in its clock jack has nothing inside it that moves, so it leaves the list
 	and costs the rig nothing at all. */
 	bool wantsTick() override {
-		return running() || follows() || clkBlep.left > 0 || rampBlep.left > 0 ||
+		return running() || follows() || clkBlep.left > 0 || rampBlep.left > 0 || runJack.open ||
 		       (hz() && (inputs[RUN_INPUT].isConnected() || phOn));
 	}
 
@@ -936,9 +1055,9 @@ struct Clock : Member, Probe, RateMode {
 	double beatsAt(int64_t f) const { return anchorBeats + ((double)f - anchorTime) / beatFrames; }
 	/** Whether beat `b`, or tick `j`, has fallen by frame `f`: each falls on
 	the floor of its time, worked out from the anchor. */
-	bool beatDue(int64_t b, int64_t f) const {
-		return anchorTime + ((double)b - anchorBeats) * beatFrames < (double)f + 1.0;
-	}
+	bool beatDue(int64_t b, int64_t f) const { return beatAt(b) < (double)f + 1.0; }
+	/** The time beat `b` falls at, a frame and a fraction. */
+	double beatAt(int64_t b) const { return anchorTime + ((double)b - anchorBeats) * beatFrames; }
 	bool tickDue(int64_t j, int64_t f) const { return tickAt(j) < (double)f + 1.0; }
 	/** The time tick `j` falls at, a frame and a fraction. */
 	double tickAt(int64_t j) const {
@@ -1369,8 +1488,11 @@ struct Clock : Member, Probe, RateMode {
 		// value, the high side took the ceiling, 3 frames of a 4-frame tick.
 		// Held under an int's reach, a followed gap of hours being possible.
 		const double tickTime = (double)lastPulseFrame + 1.0 - lastAfter;
+		halfFrom = from;
+		if (!blepWork)
+			halfFrames = highFramesOf(highFor);
 		const bool half = blepWork ? lastPulseFrame >= 0 && (double)(f + 1) - tickTime < highFor
-		                           : from >= 0 && f - from < highFramesOf(highFor);
+		                           : from >= 0 && f - from < halfFrames;
 		bool high = false;
 		if (pulsedNow) {
 			high = !pulseHigh;
@@ -1398,6 +1520,33 @@ struct Clock : Member, Probe, RateMode {
 		outputs[CLK_OUTPUT].setVoltage((high ? 10.f : 0.f) + (blepWork ? clkBlep.process() : 0.f));
 	}
 
+	/** The RUN jack heard on frame `f`, before anything reads whether it
+	runs. Where a trigger flips the run state, the switch takes it, the
+	patch performing on its own param as a trigger on a TRG's ring does, so
+	it is shown, saved and pressed as the run state and is no step of undo.
+	While a rise waits for its verdict I am asked every sample
+	(`wantsTick`, and no rest), so a trigger that turns out a gate runs from
+	the window's end. */
+	void hearRun(int64_t f, float sampleRate, bool hzMode) {
+		if (hzMode || !inputs[RUN_INPUT].isConnected()) {
+			runJack.pulled();
+			return;
+		}
+		const bool was = params[RUN_PARAM].getValue() > 0.5f;
+		const bool pulsed = runJack.heardPulse;
+		bool latch = was;
+		runJack.hear(inputs[RUN_INPUT].getVoltage() > TRIG_HIGH, f, sampleRate, relaxed(runMode), latch);
+		if (latch != was)
+			params[RUN_PARAM].setValue(latch ? 1.f : 0.f);
+		if (runJack.heardPulse != pulsed)
+			wake(); // the words and the save hear of it in my publish
+	}
+
+	/** A beat's own frames, kept while the mode, the sample rate and the
+	pitch or tempo it is worked out from stand: one division a sample saved. */
+	using BeatAsked = std::tuple<bool, float, double>;
+	Again<BeatAsked, double> ownBeatKept;
+
 	/** The Clock, each sample: RESET first, so a trigger and a RESET together
 	are a start, then its own tempo or the cable's beats, the CLK jack, and
 	whether the rig must hear of it. */
@@ -1405,6 +1554,7 @@ struct Clock : Member, Probe, RateMode {
 		const int64_t f = args.frame;
 		frameNow = f;
 		const bool hzMode = hz();
+		hearRun(f, args.sampleRate, hzMode);
 		// In hertz a tick is a fraction of a millisecond, so nothing is
 		// decided again inside a window after it: a reset or a change of the
 		// multiplier is its own sample's. Following a cable, though, the
@@ -1432,6 +1582,11 @@ struct Clock : Member, Probe, RateMode {
 		if (hzMode)
 			freqGlide.step(kept(FREQ_PARAM), args.sampleRate, args.frame, landing());
 		const bool run = running();
+		// RUN switching on, however it came (the switch, the jack, an undo,
+		// a scene), is a reset as well while Reset on run is ticked; the
+		// first sample learns whether it runs and starts nothing.
+		const bool startsHome = run && ranWas == 0 && relaxed(resetOnRun);
+		ranWas = run;
 		const bool following = follows();
 		// The RATE jack read once this sample: the rate it leaves, and whether
 		// it is free, which on its own tempo takes a change at once.
@@ -1468,7 +1623,9 @@ struct Clock : Member, Probe, RateMode {
 		double bpm = tempo();
 		// A beat's frames on its own: a tempo's quarter note, or in hertz
 		// the cycle.
-		const double ownBeat = hzMode ? args.sampleRate / pitch() : 60.0 * args.sampleRate / bpm;
+		const double ownBeat = ownBeatKept.of({hzMode, args.sampleRate, hzMode ? pitch() : bpm}, [](const BeatAsked& q) {
+			return std::get<0>(q) ? std::get<1>(q) / std::get<2>(q) : 60.0 * std::get<1>(q) / std::get<2>(q);
+		});
 		// The cable arriving: the next trigger is a start, on the tick the
 		// count stands at. Leaving: the Clock's own tempo from here, its next
 		// tick a period on, nothing made at the pull.
@@ -1490,8 +1647,11 @@ struct Clock : Member, Probe, RateMode {
 		}
 		wasFollowing = following;
 		const bool edge = beatIn.watch(inputs[CLOCK_INPUT], f);
-		// RESET: the Clock's reset, to every Seq of its rig (`restart`).
-		if (resetTrig.process(inputs[RESET_INPUT].getVoltage(), TRIG_LOW, TRIG_HIGH)) {
+		// RESET: the Clock's reset, to every Seq of its rig (`restart`), and
+		// RUN's start under Reset on run, the same reset on the same path;
+		// on one sample together they are one reset.
+		const bool resetJack = resetTrig.process(inputs[RESET_INPUT].getVoltage(), TRIG_LOW, TRIG_HIGH);
+		if (resetJack || startsHome) {
 			restart();
 			// Read before the beat, a RESET with a trigger is a start, so the
 			// gap that trigger closed is the one it fell in.
@@ -1596,8 +1756,52 @@ struct Clock : Member, Probe, RateMode {
 		                 (hzMode && (turnWhole != cnt.turnWhole || turnFrac != cnt.turnFrac || phOn != cnt.phased ||
 		                             rateLive != cntRate));
 		countDue = countDue || due;
+		// On its own tempo in BPM, running, with nothing waiting on the next
+		// sample, it knows the frame it next has anything to do.
+		const bool steady = !due && !hzMode && !following && run && ownRunning && want == rateLive && !jackOwed &&
+		                    keptId < 0 && !blepWork && !runJack.open;
+		restUntil = steady ? restAfter(f) : 0;
 		return due;
 	}
+	// The CLK jack's high half on whole frames and the frame it is measured
+	// from, as `pulseOut` last worked them out.
+	int64_t halfFrom = -1;
+	int halfFrames = 1;
+	/** The first frame after `f` on which a steady Clock has anything to do:
+	a beat or a tick falling, a pulse of the CLK jack past 1, the jack's
+	fall at its half's end, and the control period, where the readouts are
+	stored. Each is the frame the sample's own test first holds on, the
+	time it compares worked out by the function the test uses (`beatAt`,
+	`tickAt`, `ppqAt`, the half's whole frames), so the rest and the test
+	cannot disagree. A jack it stands on is the table's, a param has it
+	asked on the sample it moves (`restsOn`), and what no table sweeps, the
+	menu's choices and the sample rate, wakes it where it is set. */
+	int64_t restAfter(int64_t f) const {
+		int64_t until = f + CONTROL_PERIOD - f % CONTROL_PERIOD;
+		// The first frame g after `f` with `at` < g + 1, if before `until`.
+		auto falls = [&until, f](double at) {
+			if (!(at < (double)until))
+				return;
+			int64_t g = std::max(f + 1, (int64_t)std::floor(at));
+			while (g > f + 1 && at < (double)g)
+				g--;
+			while (!(at < (double)g + 1.0))
+				g++;
+			until = std::min(until, g);
+		};
+		falls(beatAt(nextBeat));
+		falls(tickAt(next));
+		if (ppqn > 1)
+			falls(ppqAt(ppqNext));
+		// High, the jack falls on the first frame its half no longer holds.
+		if (pulseHigh && halfFrom >= 0)
+			until = std::min(until, std::max(f + 1, halfFrom + halfFrames));
+		return until;
+	}
+	bool restsOn(int) override { return true; }
+	/** The menu's choices are read where the sample is, so a change asks a
+	resting Clock on the sample it lands (`restUntil`). */
+	void rateModeMoved() override { wake(); }
 
 	// What it sends, as announced, and whether it has something new.
 	Count cnt;
@@ -1625,9 +1829,10 @@ struct Clock : Member, Probe, RateMode {
 	after this sample's jacks, its tick rising on the next sample. */
 	const tree::Node* leftFrom = nullptr;
 	uint32_t leftResets = 0;
+	const int sClock = slotNamed("clock"); // found by name once
 	bool bracketTook = false;
 	void hearLeft(const ProcessArgs& args) {
-		const Count* left = countFrom(slotNamed("clock"));
+		const Count* left = countFrom(sClock);
 		const bool bracket = bracketTook;
 		bracketTook = false;
 		if (!left) {
@@ -1641,6 +1846,9 @@ struct Clock : Member, Probe, RateMode {
 		if (!known || !moved || bracket || inputs[RESET_INPUT].isConnected())
 			return;
 		frameNow = args.frame;
+		// At rest the jack stands as written on this sample (`restart`).
+		if (args.frame < restUntil)
+			jackFrame = args.frame;
 		restart();
 	}
 	void evaluate(const ProcessArgs& args) override {
@@ -1670,6 +1878,10 @@ struct Clock : Member, Probe, RateMode {
 		countDue = false;
 	}
 	const Count* countOut() override { return &cnt; }
+	/** With no count to send and no reset of the bracket's to hear out an
+	evaluation does nothing, and in a wake for the fraction alone no Clock
+	to my left has sent anything either: the coast is to stand. */
+	bool coastReady(const ProcessArgs& args) override { return !countDue && !bracketTook; }
 
 	/** A reset, from the RESET jack or the bracket's RESET: sent to every Seq of
 	my rig. Running on my own tempo, I re-phase there and send a tick with
@@ -1687,6 +1899,7 @@ struct Clock : Member, Probe, RateMode {
 	reset is before RUN's tick, a tick inside the window or not. */
 	void restart() {
 		const int64_t f = frameNow;
+		restUntil = 0; // whatever it rested on has moved
 		resets++;
 		if (hz())
 			phaseZero();
@@ -1883,7 +2096,9 @@ struct ClockPanel : Panel {
 	int ppqn() { return clock && !clock->hz() ? relaxed(clock->ppqnSet) : 1; }
 	/** Whether the rate is free, its jack captioned FM. */
 	bool rateFree() { return clock && rateFreeOf(clock, clock->rateSet()); }
-	uint64_t version() override { return (flash.stamp() * 32 + (uint64_t)ppqn()) * 2 + (rateFree() ? 1 : 0); }
+	/** Whether RESET is the rig's, R.ALL or S.ALL (`Clock::resetName`). */
+	bool resetsAll() { return clock && clock->resetsSeqs(); }
+	uint64_t version() override { return ((flash.stamp() * 32 + (uint64_t)ppqn()) * 2 + (rateFree() ? 1 : 0)) * 2 + (resetsAll() ? 1 : 0); }
 	void draw(const DrawArgs& args) override {
 		NVGcontext* vg = args.vg;
 		const bool hz = mode() == 1;
@@ -1895,13 +2110,14 @@ struct ClockPanel : Panel {
 		// The BPM jack is a volt an octave either way, on the tempo or,
 		// following a clock, on the ticks, so its caption is BPM in both;
 		// the tooltip says which.
-		// In hertz BPM is V/OCT and RUN is PHASE, in and out; RESET stays
-		// RESET, a reset at audio rate being a sync anyway, and CLK stays
-		// CLK, the cycle to follow as it is the beat in BPM. RATE
-		// is FM while the rate is free, its pie showing, in either mode.
+		// In hertz BPM is V/OCT and RUN is PHASE, in and out; RESET is
+		// SYNC, or S.ALL, the cycle and every SEQ it clocks re-phased at
+		// once, beside a SEQ's own SYNC (R.ALL in BPM, `Clock::resetName`); CLK stays CLK, the cycle to follow
+		// as it is the beat in BPM. RATE is FM while the rate is free, its
+		// pie showing, in either mode.
 		drawCaption(vg, CX, seqCapY(0), hz ? "V/OCT" : "BPM", INK);
 		drawCaption(vg, CX, seqCapY(2), rateJackCaption(rateFree()), INK);
-		drawCaption(vg, CX, seqCapY(3), "RESET", INK);
+		drawCaption(vg, CX, seqCapY(3), clock ? clock->resetName(true) : "RESET", INK);
 		// Past 1 pulse a beat both CLK jacks say how many, in and out.
 		const std::string clk = ppqn() > 1 ? string::f("%d%s", ppqn(), CLOCK_PPQ) : std::string("CLK");
 		drawCaption(vg, CX, seqCapY(1), clk.c_str(), INK);
@@ -2085,9 +2301,22 @@ struct ClockWidget : MemberWidget {
 		clock->params[Clock::MODE_PARAM].setValue((float)to);
 		turn.push(std::string("CLK variant: ") + clockModeWord(to));
 	}
+	/** Reset on run, in either variant, RUN being in both: a plain switch
+	with its words on the hover, one step of undo. */
+	ui::MenuItem* resetOnRunItem() {
+		return tipBoolMenuItem(
+		    "Reset on run", "Starting with RUN resets too, as RESET does, so every SEQ starts from step one; off, RUN resumes where it stopped.",
+		    whileStanding(this, [](ClockWidget* w) { return relaxed(w->clock->resetOnRun); }),
+		    whileStanding(this, [](ClockWidget* w, bool on) {
+			    dataChange(w->clock, "change CLK Reset on run", [&] {
+				    w->clock->resetOnRun.store(on, std::memory_order_relaxed);
+				    w->clock->wake();
+			    });
+		    }));
+	}
 	/** The right-click menu: in BPM the pulses a beat on the CLK jacks, in
 	hertz BLEP on the CLK and PHASE jacks, each only where it means something,
-	BLEP a plain switch with its words on the hover. */
+	BLEP a plain switch with its words on the hover; Reset on run in both. */
 	void appendContextMenu(ui::Menu* menu) override {
 		if (!clock)
 			return;
@@ -2097,26 +2326,58 @@ struct ClockWidget : MemberWidget {
 			    "BLEP", "CLK and PHASE band-limited for audio; off, sample-exact edges for logic.",
 			    whileStanding(this, [](ClockWidget* w) { return relaxed(w->clock->blep); }),
 			    whileStanding(this, [](ClockWidget* w, bool on) {
-				    dataChange(w->clock, "change CLK BLEP", [&] { w->clock->blep.store(on, std::memory_order_relaxed); });
+				    dataChange(w->clock, "change CLK BLEP", [&] {
+					    w->clock->blep.store(on, std::memory_order_relaxed);
+					    w->clock->wake();
+				    });
 			    }),
 			    "Matters on jumps: CLK's pulses and PHASE's ramp at audio rate. At LFO rates it never does."));
+			menu->addChild(resetOnRunItem());
 			MemberWidget::appendContextMenu(menu);
 			return;
 		}
-		std::vector<std::string> names;
-		for (int i = 0; i < Clock::PPQN_N; i++)
-			names.push_back(string::f("%d", Clock::ppqnOf(i)));
-		menu->addChild(createIndexSubmenuItem(
-		    CLOCK_PPQ, names,
-		    whileStanding(this,
-		                  [](ClockWidget* w) {
-			                  const int n = relaxed(w->clock->ppqnSet);
-			                  return (size_t)(n == 24 ? 2 : n == 4 ? 1 : 0);
-		                  }),
-		    whileStanding(this, [](ClockWidget* w, size_t i) {
-			    dataChange(w->clock, "change CLK PPQN", [&] { w->clock->ppqnSet.store(Clock::ppqnOf((int)i), std::memory_order_relaxed); });
+		// What a cable in RUN sends: Auto learns a gate from a trigger, Gate
+		// and Toggle force either (`RunJack`). In the module's own menu,
+		// where a setting is looked for, and nowhere else; in hertz the jack
+		// is PHASE and has none. Above PPQ, whose caption follows it.
+		static const char* const runNames[RunJack::MODES] = {"Auto", "Gate", "Toggle"};
+		menu->addChild(createSubmenuItem(
+		    "RUN jack", runNames[clamp(relaxed(clock->runMode), 0, RunJack::MODES - 1)],
+		    whileStanding(this, [](ClockWidget* w, ui::Menu* sub) {
+			    static const char* const tips[RunJack::MODES] = {
+			        "Learns what the cable sends: a gate runs while high, a short trigger starts or stops.",
+			        "Runs while the cable is high and stops when it is low.",
+			        "Each trigger starts or stops, as a press of RUN does."};
+			    for (int i = 0; i < RunJack::MODES; i++)
+				    sub->addChild(tipBoolMenuItem(
+				        runNames[i], tips[i], whileStanding(w, [i](ClockWidget* v) { return relaxed(v->clock->runMode) == i; }),
+				        whileStanding(w, [i](ClockWidget* v, bool) {
+					        dataChange(v->clock, "change CLK RUN input", [&] {
+						        v->clock->runMode.store(i, std::memory_order_relaxed);
+						        v->clock->wake();
+					        });
+				        })));
 		    })));
-		menu->addChild(createMenuLabel("For the CLK input and output"));
+		menu->addChild(resetOnRunItem());
+		// PPQ alone in the menu; what it is for, the CLK input and output,
+		// is on each count's hover.
+		menu->addChild(createSubmenuItem(
+		    CLOCK_PPQ, string::f("%d", relaxed(clock->ppqnSet)), whileStanding(this, [](ClockWidget* w, ui::Menu* sub) {
+			    for (int i = 0; i < Clock::PPQN_N; i++) {
+				    const int n = Clock::ppqnOf(i);
+				    sub->addChild(tipBoolMenuItem(
+				        string::f("%d", n),
+				        n == 1 ? "The CLK input and output, one pulse a beat."
+				               : string::f("The CLK input and output, %d pulses a beat.", n),
+				        whileStanding(w, [n](ClockWidget* v) { return relaxed(v->clock->ppqnSet) == n; }),
+				        whileStanding(w, [n](ClockWidget* v, bool) {
+					        dataChange(v->clock, "change CLK PPQN", [&] {
+						        v->clock->ppqnSet.store(n, std::memory_order_relaxed);
+						        v->clock->wake();
+					        });
+				        })));
+			    }
+		    })));
 		MemberWidget::appendContextMenu(menu);
 	}
 	/** What only the UI knows of my colour: the cable I follow and the bond. */

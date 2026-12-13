@@ -677,6 +677,14 @@ inline int shiftOnScale(int semis, const Scale& scale) {
 	const int root = scaleRoot(scale);
 	return snapToScale(root + semis, scale) - root;
 }
+/** The same for a transposition a hand holds between whole semitones: the
+interval nearest it, as `nearestInScale` places a pitch. Rounded to a
+semitone first and snapped after, a hand a little past half way from B to C
+over the white keys made C sharp, and the tie took it on to D. */
+inline int shiftNearest(float semis, const Scale& scale) {
+	const int root = scaleRoot(scale);
+	return nearestInScale((float)root + semis, scale) - root;
+}
 
 /** The pattern's notes counted, as integers and never walked: a note of the
 pattern is its period's count times the periods below it plus its place in

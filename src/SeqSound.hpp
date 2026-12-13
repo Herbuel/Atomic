@@ -61,6 +61,15 @@ header to include anywhere else. */
 	crossfade leaves behind (`soundOf`), three since a voice is sounded
 	inside either of the others. */
 	Sound stepSound, voiceSound, leftSound;
+	/** The signal handed to the member stood on (`soundStep`), made in
+	place from a voltage and kept here, so a step that hands nothing builds
+	none. */
+	Signal handedSignal;
+	const Signal* handVolts(float v) {
+		handedSignal = Signal();
+		handedSignal.setVolts(v, color, *Sealed::none());
+		return &handedSignal;
+	}
 	/** What the playhead sounds where it stands: the IN jack handed to
 	the member stood on, the member's sound, and the notes lit on the Qnt it
 	went through. The step's Sound, mine, good until the next step. */
@@ -72,7 +81,7 @@ header to include anywhere else. */
 		// does my own memory. It is the only signal a member is ever handed,
 		// and made only where there is one: most steps hand nothing.
 		static const Signal silent;
-		std::optional<Signal> handed;
+		const Signal* handed = nullptr;
 		const bool transforms = !alone && (chain[0]->traits & tree::T_STAGE);
 		// A block of Atns holds nothing, a lit one first in it included,
 		// which is a step of its own but takes no REC (`Atn::sound`).
@@ -83,9 +92,11 @@ header to include anywhere else. */
 		const bool routing = w.overAtn && in.live();
 		routeWork = routing;
 		if (in.live() && transforms && !routing)
-			handed.emplace().setVolts(in.get(), color, *Sealed::none());
-		const bool taking = in.live() && holds && w.takes && !poly;
-		recWork = in.live() && holds && !poly;
+			handed = handVolts(in.get());
+		// REC is mine where my playhead has a channel of the cable to record.
+		const bool recs = in.live() && holds && !poly && recChannel(w.wide) >= 0;
+		const bool taking = recs && w.takes;
+		recWork = recs;
 
 		Sound& snd = stepSound;
 		snd.fresh();
@@ -119,7 +130,7 @@ header to include anywhere else. */
 		// Routed, what I sound is what the Atn's own jack makes: the
 		// router and its own cable together.
 		if (routing)
-			handed.emplace().setVolts(in.get() + (chosenMember->cv.live() ? chosenMember->cv.get() : 0.f), color, *Sealed::none());
+			handed = handVolts(in.get() + (chosenMember->cv.live() ? chosenMember->cv.get() : 0.f));
 		const Signal& sig = handed ? *handed : silent;
 		chosenMember->standsAt(lane, w.along);
 		chosenMember->sound(sub, sig, color, snd); // `snd` fresh, as `sound` asks
@@ -135,11 +146,11 @@ header to include anywhere else. */
 		const bool trig = snd.type == Sound::TRIG;
 		const bool held = (w.fires || trig) && !chain[0]->pulsesSteps();
 		if (w.fires)
-			chosenMember->struck(lane, sub, args.frame + fireFrames(args, w.reaimed), w.began, w.reaimed, held, cycleBegins(w));
+			chosenMember->struck(lane, sub, fireFrames(args, w.reaimed), w.began, w.reaimed, held, cycleBegins(w));
 		// And a preview coming onto it, which fires a step's trigger once as
 		// it comes onto the member and not again while the hand stays.
 		if (byHand && previewedWas != chosenMember)
-			chosenMember->previewed(lane, args.frame + fireFrames(args, false));
+			chosenMember->previewed(lane, fireFrames(args, false));
 		previewedWas = byHand ? chosenMember : nullptr;
 		Cartridge* anchored = anchorOf(chosenMember, sub, w);
 		if (fadeNext)
@@ -149,6 +160,7 @@ header to include anywhere else. */
 			gateMask = snd.mask;
 			gateRings = rings;
 			gateHeld = held;
+			gatePulse = chain[0]->gatePercent(); // the block's leftmost, as its corner
 		}
 		return snd;
 	}
@@ -259,11 +271,12 @@ header to include anywhere else. */
 		// period yet, a step held, picked or armed, or a walk turned at
 		// PHASE, keeps every pulse in its own step (`lightAhead`).
 		const bool aheadable = gates && drive == DRIVE_TIME && !w.halt && !w.phased && !w.silent && !w.armed;
+		const int from = recChannel(wide);
 		if (taking) {
 			Taken tk;
 			tk.n = wide ? rings : 1;
 			for (int c = 0; c < tk.n; c++)
-				tk.v[c] = inputs[IN_INPUT].getVoltage(c);
+				tk.v[c] = inputs[IN_INPUT].getVoltage(from + c);
 			// What was played ahead into this step stays lit.
 			if (gates && stood == aheadMember && sub == aheadSub)
 				for (int c = 0; c < tk.n; c++)
@@ -283,9 +296,9 @@ header to include anywhere else. */
 			latchSub = sub;
 			latchN = tk.n;
 			for (int c = 0; c < tk.n; c++)
-				latchHigh[c] = inputs[IN_INPUT].getVoltage(c) >= TRIG_HIGH;
+				latchHigh[c] = inputs[IN_INPUT].getVoltage(from + c) >= TRIG_HIGH;
 		}
-		else if (w.landed || !(in.live() && holds && !poly) || !gates || stood != latchMember || sub != latchSub) {
+		else if (w.landed || !(in.live() && holds && !poly && from >= 0) || !gates || stood != latchMember || sub != latchSub) {
 			latchOn = false;
 			aheadMember = nullptr;
 			aheadMask = 0;
@@ -302,7 +315,7 @@ header to include anywhere else. */
 			bool rose = false;
 			int ahead = 0;
 			for (int c = 0; c < latchN; c++) {
-				const float v = inputs[IN_INPUT].getVoltage(c);
+				const float v = inputs[IN_INPUT].getVoltage(from + c);
 				if (!latchHigh[c] && v >= TRIG_HIGH) {
 					latchHigh[c] = true;
 					if (late)

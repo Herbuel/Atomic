@@ -6,6 +6,9 @@
 #include "Words.hpp"
 #include "Cartridge.hpp" // a member following a Poly, taken over by a stroke (`takeOver`)
 #include "NoteRows.hpp" // the caret's walk a text field's keys name (`Hand::caret`)
+#ifdef ATOMIC_DEV
+#include "JsonFile.hpp" // the mouse sensitivity (`mouseSensitivity`)
+#endif
 
 /** What a hand touches: the param widgets and their strokes, a gesture
 made one undo, the modifier keys, the screens that are drags and buttons,
@@ -139,7 +142,6 @@ struct Hand {
 			case Mod::None: return !shift() && !command() && !alt() && now() == 0;
 			case Mod::Shift: return heldShift() || now() == GLFW_MOD_SHIFT;
 			case Mod::Command: return heldCommand() || now() == RACK_MOD_CTRL;
-			case Mod::Alt: return heldAlt() || now() == GLFW_MOD_ALT;
 			default: return among(g);
 		}
 	}
@@ -148,19 +150,12 @@ struct Hand {
 			case Mod::None: return true;
 			case Mod::Shift: return shift();
 			case Mod::Command: return command();
-			case Mod::Alt: return alt();
 			case Mod::ShiftCommand: return shift() && command();
-			case Mod::CommandOrAlt: return command() || alt();
 		}
 		return false;
 	}
 	static bool in(const Gesture& g, int mods) {
-		const int m = mods & RACK_MOD_MASK;
-		if (g.mod == Mod::CommandOrAlt) {
-			const int k = m & ~GLFW_MOD_SHIFT;
-			return k == RACK_MOD_CTRL || k == GLFW_MOD_ALT;
-		}
-		return m == chord(g);
+		return (mods & RACK_MOD_MASK) == chord(g);
 	}
 	/** The chord of a key's gesture with shift let through, as Cmd+D on the
 	bracket duplicates with shift held or not, shift adding the cables. */
@@ -168,10 +163,7 @@ struct Hand {
 		return ((mods & RACK_MOD_MASK) & ~GLFW_MOD_SHIFT) == (chord(g) & ~GLFW_MOD_SHIFT);
 	}
 	static bool within(const Gesture& g, int mods) {
-		const int m = mods & RACK_MOD_MASK;
-		if (g.mod == Mod::CommandOrAlt)
-			return (m & (RACK_MOD_CTRL | GLFW_MOD_ALT)) != 0;
-		return (m & chord(g)) == chord(g);
+		return ((mods & RACK_MOD_MASK) & chord(g)) == chord(g);
 	}
 	/** A key that walks a text field's caret over its drawn rows, as `m`,
 	or false for the field's own keys: up and down, home and end, and on a
@@ -211,7 +203,6 @@ struct Hand {
 		switch (g.mod) {
 			case Mod::Shift: return GLFW_MOD_SHIFT;
 			case Mod::Command: return RACK_MOD_CTRL;
-			case Mod::Alt: return GLFW_MOD_ALT;
 			case Mod::ShiftCommand: return GLFW_MOD_SHIFT | RACK_MOD_CTRL;
 			default: return 0;
 		}
@@ -254,8 +245,64 @@ a Seq's rate. */
 const float PX_PER_RUNG = 3.f;
 /** And per step of a Seq's playhead dragged. */
 const float PX_PER_POS = 4.f;
+/** A pie's own factor on a hand's speed (`Stroke::strokeGain`), a gate pie's
+and a rate's alike: a pie is a small mark crossed by a long range, and at a
+screen's pace it reads slow beside every other part. */
+const float PIE_STROKE_GAIN = 4.f;
 /** How far a click may wobble and still be a click, in mouse pixels. */
 const float CLICK_SLOP = 3.f;
+
+// A drag on an Atomic widget locks and hides the pointer as Rack's own knobs
+// do, with no setting: a pointer left shown under the hand stopped short at
+// the window's edge and moved where no other control moves it. The keys a
+// choice of it was once kept under in Atomic.json, `dragShowsPointer` and
+// `mouseShowPointer`, are left there unread.
+
+/** Whether a hand's moves are counted exactly as they are handed over, in
+the units the screens were tuned in, with no UI scale and no sensitivity:
+the scripted hand of the harness, whose scenarios write their drags in
+those units, so a run reads the same on every display and at every
+setting. A dev build run by harness/studio.sh or check.sh, which export
+JCRACK_HARNESS_REPO into Rack's environment, and nothing else. */
+inline bool strokeAsGiven() {
+#ifdef ATOMIC_DEV
+	static const bool b = [] {
+		const char* r = std::getenv("JCRACK_HARNESS_REPO");
+		return r && *r;
+	}();
+	return b;
+#else
+	return false;
+#endif
+}
+
+/** The user's mouse sensitivity for every screen, a factor on a hand's
+stroke over the speeds the screens were tuned at relative to each other
+(1, the default), plugin-wide and kept in Atomic.json under
+`screenSensitivity`, in Atomic Global Settings. A wheel's notch is no distance and
+keeps its one unit. At 1 a hand counts `MOUSE_BASE` of the pointer's travel
+on the monitor: the screens' pixels a unit were tuned with Rack's UI scale
+in the travel, and with it taken out (`Stroke::strokeScale`) a quarter of
+the travel is the default speed, set by hand on a Mac and a Windows mouse
+alike; half was the first default and read too fast. */
+const float MOUSE_SENSITIVITY_LO = 0.25f, MOUSE_SENSITIVITY_HI = 4.f;
+const float MOUSE_BASE = 0.25f;
+inline float& mouseSensitivity() {
+	static float s = 1.f;
+	static bool read = false;
+	if (!read) {
+		read = true;
+		if (json_t* j = loadSetting("screenSensitivity")) {
+			if (json_is_number(j))
+				s = math::clamp((float)json_number_value(j), MOUSE_SENSITIVITY_LO, MOUSE_SENSITIVITY_HI);
+			json_decref(j);
+		}
+	}
+	return s;
+}
+// mouseSensitivity was the same factor over the travel itself, in a dev
+// build alone, before `MOUSE_BASE`.
+inline void saveMouseSensitivity() { saveSetting("screenSensitivity", json_real(mouseSensitivity()), {"mouseSensitivity"}); }
 
 /** A stroke's travel read the way a locked cursor gives it: what every drag
 on a screen counts its pixels with, a `VerticalDragParam` and a Trg's ring
@@ -265,19 +312,44 @@ struct Stroke {
 	int strokeMoves = 0;
 	float strokeTravel = 0.f; // pixels the pointer has travelled this stroke, either way
 	Vec strokeLeap;           // the one false move a locked cursor can put early in a stroke: see `strokeDelta`
-	/** Marks the start of a stroke, for `strokeDelta`. */
-	void strokeBegins() {
+	bool strokeByHand = true; // a hand's stroke, or a wheel's, whose notches are no hand's moves
+	float strokeGain = 1.f;   // the part's own factor on a hand's speed, a pie's (`PIE_STROKE_GAIN`)
+	/** The part's finer stroke, a pie's shift-drag: while it is held the
+	gain falls away and the hand moves at every part's own speed, the finer
+	steps being slow enough of themselves. */
+	const Gesture* gainOff = nullptr;
+	/** Marks the start of a stroke, for `strokeDelta`: a hand's, or the
+	wheel's (`VerticalDragParam::onHoverScroll`), which has no cursor to warp
+	and no speed, a notch being one unit whatever the hand did. */
+	void strokeBegins(bool hand = true) {
 		strokeFrom = system::getTime();
 		strokeMoves = 0;
 		strokeTravel = 0.f;
+		strokeByHand = hand;
 		// Where the press stood from the window's middle, in the units a move
 		// is read in: the false move is this distance, whole.
 		strokeLeap = Vec();
-		if (APP->window && APP->scene) {
+		if (hand && APP->window && APP->scene) {
 			const float ratio = APP->window->windowRatio > 0.f ? APP->window->pixelRatio / APP->window->windowRatio : 1.f;
 			strokeLeap = APP->scene->getMousePos().minus(APP->window->getSize().div(2.f * ratio));
 		}
 	}
+	/** The factor on a hand's move, the UI scale taken back out and the
+	user's mouse sensitivity and the part's own gain on it (`strokeDelta`);
+	one for a wheel's notch and for the harness's scripted hand. */
+	float strokeScale() const {
+		if (!strokeByHand || strokeAsGiven())
+			return 1.f;
+		float s = MOUSE_BASE * mouseSensitivity() * (gainOff && Hand::among(*gainOff) ? 1.f : strokeGain);
+		if (APP->window && APP->window->windowRatio > 0.f)
+			s *= APP->window->pixelRatio / APP->window->windowRatio;
+		return s;
+	}
+	/** Whether a hand's stroke holds the pointer, locked and hidden, as
+	Rack's own knobs do: in Rack's linear knob mode, where they lock it too.
+	Every stroke on a screen asks here, at its start and its end alike, so a
+	lock is always undone. */
+	static bool pointerLocks() { return settings::knobMode <= settings::KNOB_MODE_LINEAR; }
 	/** The pointer's travel this move, with the one spurious leap a locked
 	cursor on a Mac can put at the start of a stroke taken out. Rack hides the
 	cursor and warps it to the window's centre when a drag begins, and reads
@@ -291,9 +363,27 @@ struct Stroke {
 	rule, any move over twenty-four pixels in the first quarter second, lost a
 	brisk flick's whole start and turned a drag on a Clock's division into a
 	click. A dropped move is written to Rack's log, which is how the cause
-	gets confirmed. */
+	gets confirmed.
+
+	A hand's move is then counted as the pointer travelled on the monitor:
+	Rack hands a move over divided by its UI scale (its pixel ratio over the
+	window's), which `strokeScale` takes back out, so the same hand gives the
+	same value at any UI scale, on any system, the rack's zoom left out as
+	stock knobs leave it; then times the user's mouse sensitivity and Rack's
+	knob sensitivity. A wheel's notch is none of this, nor a dropped move. */
 	float strokeDelta(const widget::Widget::DragMoveEvent& e) {
-		const double since = system::getTime() - strokeFrom;
+		// Rack's knob sensitivity, which its own knobs follow, as a factor on
+		// its default: a user who has made knobs faster finds screens faster
+		// too. The click's wobble is measured unscaled (`strokeRaw`).
+		const float speed = settings::knobLinearSensitivity > 0.f ? settings::knobLinearSensitivity / 0.001f : 1.f;
+		return strokeRaw(e) * speed * strokeScale();
+	}
+	/** The same move as Rack handed it over, a leap dropped and the stroke's
+	travel counted, with no scale and no sensitivity: for a stroke that
+	follows the hand on the panel itself, a TRG's ring sizing, where the
+	pointer's place is the value. */
+	float strokeRaw(const widget::Widget::DragMoveEvent& e) {
+		const double now = system::getTime(), since = now - strokeFrom;
 		const float dy = e.mouseDelta.y;
 		// And whatever move of the first few is that very distance, from the
 		// press to the window's middle, which is what the cursor reads before
@@ -317,11 +407,7 @@ struct Stroke {
 		strokeMoves++;
 		if (!leap)
 			strokeTravel += std::fabs(dy);
-		// Rack's knob sensitivity, which its own knobs follow, as a factor on
-		// its default: a user who has made knobs faster finds screens faster
-		// too. The click's wobble above is measured unscaled.
-		const float speed = settings::knobLinearSensitivity > 0.f ? settings::knobLinearSensitivity / 0.001f : 1.f;
-		return leap ? 0.f : dy * speed;
+		return leap ? 0.f : dy;
 	}
 	/** Whether the stroke has become a drag: the pointer has travelled more
 	than a click's wobble, so a trackpad click that slides a pixel is a click
@@ -387,9 +473,9 @@ struct VerticalDragParam : ParamWidget, Stroke, ResetSpends {
 	with no clock, its rate dimmed, does not turn it under a drag), and a screen
 	draws itself as it says it is. Asked only with a module behind it. */
 	virtual bool idle() { return false; }
-	/** Marks the start of a stroke, for `strokeDelta`. */
-	void strokeBegins() {
-		Stroke::strokeBegins();
+	/** Marks the start of a stroke, a hand's or the wheel's, for `strokeDelta`. */
+	void strokeBegins(bool hand = true) {
+		Stroke::strokeBegins(hand);
 		spent = false;
 	}
 	/** The whole steps the travel in the accumulator has crossed, taken out
@@ -452,6 +538,12 @@ struct VerticalDragParam : ParamWidget, Stroke, ResetSpends {
 		resetToDefault(pq);
 	}
 
+	/** A hand's stroke in Rack's linear knob mode holds the pointer, unless
+	a dev build's Show pointer leaves it free; the same answer at the
+	stroke's start and end, so a lock is always undone. */
+	bool locksPointer() const {
+		return !wheeling && pointerLocks();
+	}
 	void onDragStart(const DragStartEvent& e) override {
 		if (e.button != GLFW_MOUSE_BUTTON_LEFT)
 			return;
@@ -459,10 +551,8 @@ struct VerticalDragParam : ParamWidget, Stroke, ResetSpends {
 		startValue = pq ? pq->getValue() : 0.f;
 		dragAccum = 0.f;
 		moved = false;
-		strokeBegins();
-		if (wheeling)
-			strokeLeap = Vec(); // no cursor to warp under a wheel
-		else if (settings::knobMode <= settings::KNOB_MODE_LINEAR)
+		strokeBegins(!wheeling);
+		if (locksPointer())
 			APP->window->cursorLock();
 		onDragActive(true);
 		ParamWidget::onDragStart(e);
@@ -514,7 +604,7 @@ struct VerticalDragParam : ParamWidget, Stroke, ResetSpends {
 	void onDragEnd(const DragEndEvent& e) override {
 		if (e.button != GLFW_MOUSE_BUTTON_LEFT)
 			return;
-		if (!wheeling && settings::knobMode <= settings::KNOB_MODE_LINEAR)
+		if (locksPointer())
 			APP->window->cursorUnlock();
 		onDragActive(false);
 		// A double click's reset is recorded here, and so is whatever a
@@ -625,6 +715,17 @@ whether command and shift are held, and is no stroke: BLEP's and
 Oversampling's either side of OUT, whose gestures reach the other diode and
 the other Seqs of the rig, the bracket's to make (`setAlongRun`, Bracket.hpp).
 
+A lamp with no switch (`onParam` none, `clicked` empty) is a value alone, a
+gate pie over a pulse jack (`addGatePie`, Bracket.hpp): lit while above
+nought, its rim the value, a plain stroke stepping its whole counts as any
+screen's does, and `tenths` held stepping by `tenthsBy` on their grid, the
+ends keeping no travel (`VerticalDragParam::strokeMove`); a double click is
+its default, or where it stands there already, `fromDefault`. It hands
+every value a stroke lands on, and a double click's
+reset, to `gang`, the same value on the touching modules, in the stroke's
+one undo, while `ganging` says so: with `gangBy` held, or with `aloneBy`
+not held, the touching modules being the rule and `aloneBy` the exception.
+
 `shown` says whether it means anything where its module stands, and it is
 not there while it does not, so a hand never meets a control that moves
 nothing; with no module, in the browser, the one shown there is, dim. */
@@ -648,6 +749,21 @@ struct EdgeLampParam : Hovered<VerticalDragParam>, DarkFace {
 	const Gesture* row = nullptr;
 	const Gesture* toggle = nullptr;
 	const Gesture* fine = nullptr;
+	const Gesture* tenths = nullptr;
+	int tenthsBy = 1;
+	const Gesture* gangBy = nullptr;
+	const Gesture* aloneBy = nullptr;
+	std::function<void(GestureChanges&, float)> gang;
+	/** A value alone's double click where it already stands at its default:
+	where it goes instead, a count (a gate pie's half step), so a second
+	double click toggles between the two; none (-1), the default again. */
+	int fromDefault = -1;
+	/** Whether this stroke or reset reaches the touching modules (above). */
+	bool ganging() const {
+		if (!gang || !module)
+			return false;
+		return aloneBy ? !Hand::among(*aloneBy) : gangBy && Hand::held(*gangBy);
+	}
 	bool inBrowser = true;  // shown with no module, in the browser
 	/** A lamp that is one choice with others: `inForce` says whether its
 	switch acts where it stands, lit only while it does (none, always);
@@ -663,8 +779,16 @@ struct EdgeLampParam : Hovered<VerticalDragParam>, DarkFace {
 	}
 	/** A switch and its value at once: the wheel scrolls past it. */
 	bool wheelTakes() override { return false; }
+	/** A value alone (above). */
+	bool valueAlone() const { return onParam < 0 && !clicked; }
 	bool lit() {
+		if (valueAlone())
+			return module && module->params[paramId].getValue() > 0.f;
 		return module && onParam >= 0 && module->params[onParam].getValue() > 0.5f && (!inForce || inForce());
+	}
+	float unit() override {
+		// `among`, not `held`: shift with command, this step alone by tenths.
+		return valueAlone() && tenths && Hand::among(*tenths) ? (float)tenthsBy : 1.f;
 	}
 	/** The switch to `on`, noted first so the gesture's one undo puts it
 	back with the value. */
@@ -735,7 +859,7 @@ struct EdgeLampParam : Hovered<VerticalDragParam>, DarkFace {
 	the line says what is set: "Slew: 2 ms", "Slew: Off". */
 	void say() {
 		engine::ParamQuantity* pq = getParamQuantity();
-		if (pq && onParam >= 0)
+		if (pq && (onParam >= 0 || valueAlone()))
 			Hand::readout(this, pq->getLabel() + ": " + pq->getDisplayValueString());
 	}
 	void onDragEnd(const DragEndEvent& e) override {
@@ -750,6 +874,13 @@ struct EdgeLampParam : Hovered<VerticalDragParam>, DarkFace {
 	void strokeMove(const DragMoveEvent& e) override {
 		if (toggled || e.button != GLFW_MOUSE_BUTTON_LEFT)
 			return;
+		if (valueAlone()) {
+			VerticalDragParam::strokeMove(e);
+			if (moved && ganging())
+				gang(own, module->params[paramId].getValue());
+			say();
+			return;
+		}
 		strokeStep(e);
 		say();
 	}
@@ -801,25 +932,55 @@ struct EdgeLampParam : Hovered<VerticalDragParam>, DarkFace {
 	/** Off, the default, and nothing else: the value is kept, as a
 	shift-click keeps it, and a stroke from off starts at the bottom of the
 	scale whatever was kept (`strokeMove`). */
-	void resetToDefault(engine::ParamQuantity*) override { turn(false); }
+	void resetToDefault(engine::ParamQuantity* pq) override {
+		if (valueAlone()) {
+			// The value of the part clicked decides, a count; the block, or
+			// this one alone, takes it as a stroke does.
+			const int def = wholeOf(pq->getDefaultValue());
+			const float to = fromDefault >= 0 && wholeOf(pq->getValue()) == def ? (float)fromDefault : (float)def;
+			pq->setValue(to);
+			if (ganging())
+				gang(own, to);
+		}
+		else
+			turn(false);
+	}
 	void recordStroke() override {
 		engine::ParamQuantity* pq = getParamQuantity();
 		own.noteAt(this, startValue);
 		own.push("change " + (pq ? pq->getLabel() : std::string()));
 	}
-	/** Its tab is the panel's, part of the block's outline (`EdgeTab`). */
-	void draw(const DrawArgs&) override {}
+	/** A gate pie (`bitten`, set by `addGatePie`) is drawn in negative space
+	(`PIE_NEGATIVE_SPACE`), a look of its own; every other lamp keeps the lit
+	lamp, the slew included, whose centre lights while any slew is on and
+	whose rim its time fills, so the slew never reads as a gate. `ring` is its
+	tab's radius and `side` its edge, set where it is placed (`addEdgeLamp`). */
+	float ring = 0.f;
+	int side = 1;
+	bool bitten = false;
+	bool negative() const { return PIE_NEGATIVE_SPACE && bitten; }
+	float fill() { return fillOf && module && lit() ? clamp(fillOf(), 0.f, 1.f) : 0.f; }
+	/** Its tab is the panel's, part of the block's outline (`EdgeTab`); a
+	pie in negative space fills it here, in the plain layer, being ground. */
+	void draw(const DrawArgs& args) override {
+		if (negative())
+			paintEdgePie(args.vg, box.size.x / 2.f, box.size.y / 2.f, ring, mm2px(EDGE_LAMP_R), side, fill());
+	}
 	void drawLayer(const DrawArgs& args, int layer) override {
-		if (layer != 1)
+		if (layer != 1 || negative())
 			return;
 		paintEdgeLamp(args.vg, box.size.x / 2.f, box.size.y / 2.f, mm2px(EDGE_LAMP_R), colorOf(), lit(), hovered,
 		              fillOf && module ? fillOf() : 0.f);
 	}
 	/** Unpowered, the lamp is out whatever it holds, as a Trg's ring is,
 	all in the plain layer (`MemberWidget::unpowered`): the dim disc of a
-	lamp that is off, no glow and no rim, on the tab the panel keeps. */
+	lamp that is off, no glow and no rim, on the tab the panel keeps; a pie
+	in negative space empty, its centre alone. */
 	void drawDark(const DrawArgs& args) override {
-		paintEdgeLamp(args.vg, box.size.x / 2.f, box.size.y / 2.f, mm2px(EDGE_LAMP_R), colorOf(), false, false);
+		if (negative())
+			paintEdgePie(args.vg, box.size.x / 2.f, box.size.y / 2.f, ring, mm2px(EDGE_LAMP_R), side, 0.f);
+		else
+			paintEdgeLamp(args.vg, box.size.x / 2.f, box.size.y / 2.f, mm2px(EDGE_LAMP_R), colorOf(), false, false);
 	}
 };
 /** An edge lamp for `paramId` of `module`, switched by `onParam` (itself,
@@ -831,6 +992,8 @@ inline EdgeLampParam* addEdgeLamp(ModuleWidget* mw, Module* module, int paramId,
 	const float x = tab.side < 0 ? BLOCK_INSET : PANEL_W - BLOCK_INSET;
 	EdgeLampParam* e = createParamCentered<EdgeLampParam>(mm2px(Vec(x, tab.yMm)), module, paramId);
 	e->onParam = onParam;
+	e->ring = mm2px(tabRadiusMm(tab));
+	e->side = tab.side;
 	e->shown = shown;
 	e->colorOf = colorOf;
 	mw->addParam(e);
@@ -1116,6 +1279,36 @@ struct VariantArrow : GlyphButton, HintSource {
 	const Hinted* hinted() override {
 		Widget* at = nullptr;
 		return !words.gestures.empty() ? &words : parent ? hintedOf(parent, at) : nullptr;
+	}
+	/** A variant is switched on the release, and only where the pointer let
+	go within a click's wobble (`CLICK_SLOP`) of where it pressed: an arrow
+	stands at the panel's edge, where a hand takes a module to move it, and
+	a quick move begun on one is a move. So the press is not taken here: it
+	goes on to what stands under the arrow, the panel at last, as a press
+	anywhere else on it would, and Rack drags the module; the panel follows
+	the pointer, so the release comes back to me wherever the module went,
+	and the pointer's travel in the scene, not on the panel, says which it
+	was. A press let go off me is forgotten at my next press; a release
+	that finds me without one, or far from it, does nothing. */
+	bool pressed = false;
+	Vec pressAt;
+	void onButton(const ButtonEvent& e) override {
+		if (e.button != GLFW_MOUSE_BUTTON_LEFT)
+			return GlyphButton::onButton(e);
+		if (e.action == GLFW_PRESS) {
+			pressed = true;
+			pressAt = getAbsoluteOffset(e.pos);
+			return;
+		}
+		if (e.action != GLFW_RELEASE || !pressed)
+			return;
+		pressed = false;
+		if (getAbsoluteOffset(e.pos).minus(pressAt).norm() > CLICK_SLOP)
+			return;
+		// Asked whatever the screen shows, which is a frame behind.
+		if (act)
+			act();
+		e.consume(this);
 	}
 };
 /** A module's variant arrows, two step arrows shown only while the hand is

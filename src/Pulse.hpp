@@ -8,12 +8,13 @@
 #include <simd/functions.hpp>
 #include "Whole.hpp"
 
-/** How long things last: a trigger on a cable, and a transient on a screen.
+/** How long things last: a pulse on a cable, and a transient on a screen.
 
-Two lengths, kept apart on purpose. What a cable carries is Rack's standard trigger, and every trigger
-the plugin puts out is that one, wherever it is made or passed on: a longer
-gate is a different thing and is made as one, never a trigger stretched by
-the way it travelled. What a screen shows of a signal is another matter: a
+Two lengths, kept apart on purpose. What a cable carries is a pulse whose
+length the output's gate pie sets (`gateFrames`), a millisecond's trigger at
+its least and the whole step at its most, and every pulse the plugin puts out
+is made by one component (`Gates`), wherever it is made or passed on, never a
+pulse stretched by the way it travelled. What a screen shows of a signal is another matter: a
 millisecond is a sixteenth of a frame and an eye never sees it, so a screen
 that watches a signal holds a short transient and lets it fall, and a
 one-sample spike shows as a blink. Both are constants here and nowhere else,
@@ -35,8 +36,9 @@ volt. */
 const float TRIG_LOW = 0.1f;
 const float TRIG_HIGH = 1.f;
 
-/** A trigger on a cable: ten volts for a millisecond, the VCV voltage
-standard's trigger and what Fundamental's dsp::PulseGenerator gives. */
+/** A pulse's height, and its length where no step is known: ten volts for
+a millisecond, the VCV voltage standard's trigger and what Fundamental's
+dsp::PulseGenerator gives. */
 const float TRIG_VOLTS = 10.f;
 const int TRIG_MS = 1;
 
@@ -48,16 +50,170 @@ inline int64_t pulseFrames(float sampleRate) {
 	return (hz * TRIG_MS + 999) / 1000;
 }
 
-/** How long a trigger stands when the next may come sooner than a
-millisecond after it: `pulse` samples (`pulseFrames`), or half of `gap`, the
-samples to the next as far as the firer knows, whichever is shorter, and never
-under one. A Seq stepping faster than two milliseconds, a Clock at 4095 BPM
-times x255, still puts out a trigger a step, each parted from the next by a
-fall, rather than a run of them merged into one gate. Under two samples a step there is no room
-for a fall and they run together, which no cable can carry otherwise. */
+/** A trigger where the next may come sooner than a millisecond after it:
+`pulse` samples (`pulseFrames`), or half of `gap`, the samples to the next as
+far as the firer knows, whichever is shorter, and never under one. A Seq
+stepping faster than two milliseconds, a Clock at 4095 BPM times x255, still
+puts out a trigger a step, each parted from the next by a fall. Under two
+samples a step there is no room for a fall and they run together. */
 inline int64_t triggerFrames(int64_t pulse, int64_t gap) {
 	return std::max<int64_t>(1, std::min(pulse, gap / 2));
 }
+
+/** A gate pie's scale, a whole percent of the step, a count, and its
+default: nought, the trigger, so every pulse stays what it was until a hand
+turns the pie, and a save from before the pie, which carries none, loads it
+at the same nought with nothing to map. One constant each, so either is set
+in one place. */
+const int GATE_FULL = 100;
+const int GATE_DEFAULT = 0;
+
+/** How long a pulse stands, by its output's gate pie, `percent` of the step,
+nought to `GATE_FULL`: at nought the trigger (`trig`, `triggerFrames`), bit
+for bit what every pulse was before the pie; above it that share of `step`,
+the step the pulse marks as far as its firer knows (a Clock's tempo, the next
+crossing of a rate, or the steps measured under an outside clock or a
+PHASE), counted in integers and never shorter than the trigger; at full the
+whole step less a sample, so a legato gate still falls between two steps and
+an envelope fed it retriggers. Where no step is known it is the trigger. A
+step of one sample leaves no room for a fall, and `Gates` takes the next
+rise a sample late. */
+inline int64_t gateFrames(int64_t trig, int64_t step, int percent) {
+	if (percent <= 0 || step <= 0 || step == INT64_MAX)
+		return trig;
+	const int64_t whole = std::max<int64_t>(1, step - 1);
+	const int64_t part = step / GATE_FULL * percent + step % GATE_FULL * percent / GATE_FULL;
+	return std::min(whole, std::max(trig, part));
+}
+
+/** A pulse fired: its sample, its trigger, and the step it marks (none,
+`INT64_MAX`), handed from a firer to whatever puts it out, which ends it by
+its own pie (`until`). */
+struct Fire {
+	int64_t frame = 0, trig = 1, step = INT64_MAX;
+	int64_t until(int percent) const { return frame + gateFrames(trig, step, percent); }
+};
+
+/** The pulses a module puts out, one lane a channel or a jack: every pulse
+the family fires is one of these, so a SEQ's pulse jack, its gates over a
+block of TRGs, a step's TRG out and a TRG's rings all rise, hold and fall the
+same way, each lane its length by its output's gate pie (`gateFrames`).
+Lane `l` is high from its fire until `fall[l]`, while the hand holds it as
+well (`hold`). A lane fired again while still high stays high, its fall the
+new one's (or, `longest`, the later of the two), where it is fired twice on
+one sample, one pulse, and wherever the pie is at nought, the trigger every
+pulse was before the pie and kept so bit for bit. A firer never fires again
+the pulse it already sent (a landing re-aimed inside its window fires only
+what it had not, `Strikes`), so any other fire is a new pulse, and a gate
+fired while still high falls on that sample and rises on the next, so whatever it clocks
+sees two edges and an envelope fed back-to-back gates starts again: the rise
+comes a sample late only where two pulses meet. Pure state, the frames the engine's: the owner
+writes its jack from `mask` whenever `fire` or `tick` moves it, and rests
+until `next`, a fall being an event the way a rise is. */
+template <int N>
+struct Gates {
+	static_assert(N >= 1 && N <= 32, "a lane a bit of one word");
+	int64_t fall[N] = {};
+	uint32_t high = 0;     // the lanes high now
+	uint32_t owed = 0;     // lanes fired while high: low on the fire's sample, high on the next
+	uint32_t held = 0;     // lanes the hand holds past their fall
+	uint32_t firedNow = 0; // the lanes fired on the sample `firedAt`
+	int64_t owedAt = -1;   // the sample `owed` was made on
+	int64_t firedAt = -1;
+	bool longest = false;  // a pulse fired again keeps the later fall, where the owner's always did
+	static Gates keepingLongest() {
+		Gates g;
+		g.longest = true;
+		return g;
+	}
+	uint32_t mask() const { return high; }
+	bool any() const { return (high | owed) != 0; }
+	/** Lanes `m` fired by `f`, each to stand by the pie `percent` (`Fire`).
+	A lane fired twice on one sample is one pulse. */
+	void fire(uint32_t m, const Fire& f, int percent) {
+		const int64_t frame = f.frame;
+		const int64_t until = std::max(f.until(percent), frame + 1);
+		if (frame != firedAt) {
+			firedAt = frame;
+			firedNow = 0;
+		}
+		for (; m; m &= m - 1) {
+			const int l = __builtin_ctz(m);
+			if (l >= N)
+				break;
+			const uint32_t bit = 1u << l;
+			if (((high | owed) & bit) && (percent <= 0 || (firedNow & bit))) {
+				fall[l] = longest ? std::max(fall[l], until) : until;
+				continue;
+			}
+			// A gate that ran right up to this sample, its step shorter than
+			// its firer foresaw (a clock's pulse a sample early on a free
+			// rate), fell on it: met as one still high, or the jack would go
+			// from one gate into the next with no sample low between.
+			const bool met = ((high | owed) & bit) || (percent > 0 && fall[l] == frame);
+			firedNow |= bit;
+			fall[l] = until;
+			if (met) {
+				high &= ~bit;
+				owed |= bit;
+				owedAt = frame;
+			}
+			else
+				high |= bit;
+		}
+	}
+	/** One lane, as `fire`. */
+	void fireOne(int lane, const Fire& f, int percent) {
+		if (lane >= 0 && lane < N)
+			fire(1u << lane, f, percent);
+	}
+	/** The hand holds lanes `m` high past their fall, or lets them go. */
+	void hold(uint32_t m) { held |= m; }
+	void release(uint32_t m) { held &= ~m; }
+	/** Frame `frame`: lanes past their fall let go, then the rises owed
+	since an earlier sample. Returns whether the mask moved. */
+	bool tick(int64_t frame) {
+		const uint32_t was = high;
+		for (uint32_t m = high & ~held; m; m &= m - 1) {
+			const int l = __builtin_ctz(m);
+			if (frame >= fall[l])
+				high &= ~(1u << l);
+		}
+		if (owed && frame > owedAt) {
+			high |= owed;
+			owed = 0;
+		}
+		return high != was;
+	}
+	/** The soonest frame anything moves with no fire: a fall, or a rise
+	owed; INT64_MAX where none comes by itself (nothing high, or only lanes
+	the hand holds, whose release is a poke). */
+	int64_t next() const {
+		int64_t n = owed ? owedAt + 1 : INT64_MAX;
+		for (uint32_t m = high & ~held; m; m &= m - 1)
+			n = std::min(n, fall[__builtin_ctz(m)]);
+		return n;
+	}
+	/** Every lane let go at once, a jack that stops being a pulse jack. */
+	void clear() { high = owed = held = 0; }
+};
+
+/** A step measured between the rises a cable brings, where nothing else
+says how long a step is: the shorter of the gap that just ended and the one
+before it, so a stream resumed after a pause is measured by its tempo and
+not by the pause; none before a second rise. */
+struct StepMeter {
+	int64_t at = -1, gap = -1;
+	/** A rise on `frame`: the step it marks, or -1 where none is known. */
+	int64_t mark(int64_t frame) {
+		const int64_t since = at >= 0 && frame > at ? frame - at : -1;
+		const int64_t step = since < 0 ? gap : gap < 0 ? since : std::min(since, gap);
+		if (since >= 0)
+			gap = since;
+		at = frame;
+		return step;
+	}
+};
 
 /** A transient on a screen: how long a mark takes to fall from full to
 nothing, a bar from ten volts or a ring's bloom from its brightest. A

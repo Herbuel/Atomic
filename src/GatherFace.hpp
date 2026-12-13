@@ -309,7 +309,7 @@ struct GatherStrip : ScreenButton, Stroke {
 		strokeBegins();
 		strokeCycle = cycle();
 		strokeAt = (int)(std::find(strokeCycle.begin(), strokeCycle.end(), code()) - strokeCycle.begin());
-		if (settings::knobMode <= settings::KNOB_MODE_LINEAR)
+		if (pointerLocks())
 			APP->window->cursorLock();
 		ParamWidget::onDragStart(e);
 	}
@@ -339,7 +339,7 @@ struct GatherStrip : ScreenButton, Stroke {
 	void onDragEnd(const DragEndEvent& e) override {
 		if (e.button != GLFW_MOUSE_BUTTON_LEFT || !module)
 			return;
-		if (settings::knobMode <= settings::KNOB_MODE_LINEAR)
+		if (pointerLocks())
 			APP->window->cursorUnlock();
 		engine::ParamQuantity* pq = getParamQuantity();
 		if (pq && pq->getValue() != startValue)

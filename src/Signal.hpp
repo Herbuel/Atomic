@@ -70,6 +70,13 @@ struct Mapping {
 	int landSemis = 0;
 	Scale scale;               // a Qnt's pattern; none for none
 	bool spanned = false;      // the reach is a span of notes already, laid by an Atn after a quantizer (`shapeAtnNotes`)
+	// The span's ends are notes on the keys as set, a UNI Atn's floor and
+	// top over a keyboard: the keyboard's transpose in semitones moves them,
+	// as it moves every note it gives out, so the notes walked between are
+	// the keys as set moved, never other keys picked in the same place
+	// (`keysMoved`). A transpose by degrees moves the notes themselves
+	// (`Slots::windowNotes`), and leaves `base` at nought.
+	bool asSet = false;
 	const tree::Node* quantNode = nullptr; // the quantizer that set the scale, empty or not
 	int quantColor = -1;       // and the colour it wears, for the CVs quantized through it
 	// An Atn its CV holds over a roll (`HELD_ROLL`): the chord scaled about
@@ -127,6 +134,7 @@ struct Mapping {
 	static bool each(const Mapping& a, const Mapping& b, Same same) {
 		return same(a.reach, b.reach) && same(a.preShift, b.preShift) && same(a.postShift, b.postShift) &&
 		       same(a.landSemis, b.landSemis) && same(a.scale, b.scale) && same(a.spanned, b.spanned) &&
+		       same(a.asSet, b.asSet) &&
 		       same(a.quantNode, b.quantNode) && same(a.quantColor, b.quantColor) && same(a.rollGain, b.rollGain) &&
 		       same(a.rollCents, b.rollCents) && same(a.divOrigin, b.divOrigin) && same(a.divGain, b.divGain) &&
 		       same(a.divCentre, b.divCentre) && same(a.divScale, b.divScale) && same(a.laneMode, b.laneMode) &&
@@ -157,6 +165,9 @@ struct Mapping {
 	wherever it stands. A roll shares the whole travel among
 	its notes and stays outside the span. */
 	bool laid() const { return scale.any() && !scale.spread && !spanned; }
+	/** What a keyboard's transpose in semitones moves a span on the keys as
+	set by (`asSet`), in volts: nought for any other window. */
+	float keysMoved() const { return asSet && scale.any() && !scale.spread ? (float)scale.base / 12.f : 0.f; }
 	float span() const {
 		if (!laid())
 			return 2.f * reach;
@@ -166,14 +177,14 @@ struct Mapping {
 	}
 	float bottom() const {
 		if (!laid())
-			return -reach + preShift;
+			return -reach + preShift + keysMoved();
 		float lo, hi;
 		noteSpan(reach, scale, lo, hi);
 		return (reach < 0.f ? hi : lo) + preShift;
 	}
 	float top() const {
 		if (!laid())
-			return reach + preShift;
+			return reach + preShift + keysMoved();
 		float lo, hi;
 		noteSpan(reach, scale, lo, hi);
 		return (reach < 0.f ? lo : hi) + preShift;
@@ -741,6 +752,7 @@ inline void shapeAtn(Mapping& m, float top) {
 	m.postShift = 0;
 	m.landSemis = 0;
 	m.spanned = false;
+	m.asSet = false;
 	m.rollGain = 1.f;
 	m.rollCents = 0;
 	m.divOrigin = 0.f;
@@ -876,6 +888,28 @@ struct MemberFace {
 	oversampled points between two samples by it (`Seq::bandLimit`). False
 	for a point, whose step holds the one value it sounded. */
 	virtual bool voltsAlong(float along, float& v) const { return false; }
+	/** What a stretch sounds at `along`, into a fresh `out` as `sound`
+	leaves it there, with no window taken, no standing told and nothing
+	lit: the jack's alone, for a reader that plays the stretch between two
+	evaluations (`Seq::coast`). False for a point. */
+	virtual bool soundAlong(float along, Sound& out) { return false; }
+	/** Where what a stretch sounds is a straight line as it stands, its
+	ends and its range, so `soundAlong` is `StraightLine::volts` of the
+	place: for Eco's voice, which reads it every sample (`Seq::voice`).
+	False for a bend, a spline or a point. */
+	struct StraightLine {
+		float a = 0.f, b = 0.f, lo = 0.f, hi = 0.f;
+		/** The jack's volts at `along`, worked out as the stretch works
+		them out (a CRV's `semisAt`, then `Sound::lineVolts`). */
+		__attribute__((always_inline)) float volts(float along) const {
+			const float x = along < 1.f ? (along > 0.f ? along : 0.f) : 1.f;
+			const float u = a + (b - a) * x;
+			const float t = (u + 1.f) * 0.5f;
+			const float semis = sane(lo * (1.f - t) + hi * t) * 12.f;
+			return sane(semis / 12.f);
+		}
+	};
+	virtual bool straightAlong(StraightLine& line) const { return false; }
 	/** A value taken into sub-step `sub`. */
 	virtual void take(int sub, const Taken& t) {}
 	/** A Seq's ROUTE, routed into this member while its playhead stands on
@@ -912,18 +946,18 @@ struct MemberFace {
 	/** At evaluate: the playhead standing on sub-step `sub` here, the whole
 	member when -1, struck it: a step began there and its trigger fired,
 	which a Trg's bloom answers, and its rings' own jacks, a pulse each
-	ending on frame `until`. `began` is the reader's serial of steps begun
+	fired by `f`, each standing by its own output's gate pie (`Fire`). `began` is the reader's serial of steps begun
 	and `again` says the landing was re-aimed inside its window with no step
 	begun, so a ring already fired for that serial in this lane is not fired
 	twice, as the reader's own jack does not (one pulse, one decision).
 	`held` says the block holds its lit steps as gates (`pulsesSteps`), so
 	nothing fires on the landing and a Trg's ring does not bloom. `cycles`
 	says the landing begins the reader's cycle, where its EOC fires. */
-	virtual void struck(int lane, int sub, int64_t until, uint32_t began, bool again, bool held, bool cycles) {}
+	virtual void struck(int lane, int sub, const Fire& f, uint32_t began, bool again, bool held, bool cycles) {}
 	/** At evaluate, after `read`: a preview has just come onto me in this
-	lane, which fires a step's TRG once as a landing does, its trigger ending
-	on frame `until` (`Cartridge::writeStepJack`). */
-	virtual void previewed(int lane, int64_t until) {}
+	lane, which fires a step's TRG once as a landing does, its pulse fired by
+	`f` (`Cartridge::writeStepJack`). */
+	virtual void previewed(int lane, const Fire& f) {}
 	/** At evaluate: the walk's own step stands here, before a PHASE turn
 	carried the playhead on, in this lane: where the halo goes while the line
 	goes where `read` says. A Seq with no turn anchors where it reads. `sub`

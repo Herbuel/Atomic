@@ -645,5 +645,5 @@
   "rigCables": [],
   "scenes": [],
   "scene": 0,
-  "note": "TIP: You can drag across all gains to set multiple values in one gesture. "
+  "note": "TIP: Cable each sound into an ATN's IN jack; an ATN with nothing in its IN stays out of the MIX. Drag across the gains to set several in one gesture."
 }

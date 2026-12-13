@@ -435,11 +435,9 @@ struct Ground : Widget, StaticPart {
 		if (args.clipBox.size.x <= 0.f || args.clipBox.size.y <= 0.f)
 			return; // nothing of us on screen, and nothing of the run either
 		const GroundJob job = what == PLATE ? PLATE_JOB : PARTS_JOB;
-		if (groundPainted(me, job))
+		if (!paintsForRun(me, *run, job))
 			return; // somebody drawn before us has done it this frame
 		const std::vector<ModuleWidget*>& members = *run;
-		for (ModuleWidget* m : members)
-			markGroundPainted(m, job);
 
 		NVGcontext* vg = args.vg;
 		nvgSave(vg);
@@ -478,11 +476,9 @@ struct Ground : Widget, StaticPart {
 			return;
 		ModuleWidget* me = owner();
 		const std::vector<ModuleWidget*>* run = me ? runOf(me) : nullptr;
-		if (!run || run->size() < 2 || groundPainted(me, LIT_JOB))
+		if (!run || run->size() < 2 || !paintsForRun(me, *run, LIT_JOB))
 			return;
 		const std::vector<ModuleWidget*>& members = *run;
-		for (ModuleWidget* m : members)
-			markGroundPainted(m, LIT_JOB);
 		NVGcontext* vg = args.vg;
 		nvgSave(vg);
 		nvgResetScissor(vg);

@@ -61,6 +61,7 @@ struct Trg final : Cartridge, Probe {
 		OWN_PARAM,                              // set by hand over a Poly's channels, no face of its own
 		IN_VARIANT_PARAM,                       // the IN jack's variant while a Seq steps me, its arrows' alone
 		OUT_VARIANT_PARAM,                      // and the OUT jack's
+		GATE_PARAM,                             // the gate pie over OUT, how long my pulses stand (`configGate`)
 		PARAMS_LEN
 	};
 	enum InputId {
@@ -159,17 +160,30 @@ struct Trg final : Cartridge, Probe {
 	Poly's feed is taken over by the stroke instead. */
 	bool invertible() { return !pulseShown() && !inSetsNow(); }
 
-	/** The pulses, asked by the hand a ring at a time (`askPulse`), bit 0
-	the top ring, and taken on the audio thread's next sample. */
+	/** The pulses, asked by the hand a ring at a time (`askPulse`,
+	`holdPulse`), bit 0 the top ring, and taken on the audio thread's next
+	sample; and the rings the hand holds down, its pulse standing until the
+	hand leaves the ring. */
 	std::atomic<int> pulseAsk{0};
-	int64_t pulseUntil[TRG_RINGS] = {}; // the frame each ring's pulse ends on
-	int pulsingWork = 0;                // the rings whose pulse is high
-	/** UI thread, or a headless test: a pulse on ring `r`, if the rings pulse. */
+	std::atomic<int> handHeld{0};
+	Gates<TRG_RINGS> pulses;          // the rings' pulses, standing alone
+	StepMeter cableSteps[TRG_RINGS];  // the rises a cable fires each ring with, measured
+	/** UI thread, or a headless test: a pulse on ring `r`, if the rings pulse,
+	a tap with no hand left on it. */
 	void askPulse(int r) override {
 		if (r < 0 || r >= TRG_RINGS)
 			return;
 		pulseAsk.fetch_or(1 << r, std::memory_order_relaxed);
 		wake(); // no param moved, so the table would not see it
+	}
+	/** UI thread: the hand down on ring `r`, a pulse there standing until
+	the hand leaves it, or, `r` minus one, the hand lifted from them all. */
+	void holdPulse(int r) {
+		const int m = r >= 0 && r < TRG_RINGS ? 1 << r : 0;
+		handHeld.store(m, std::memory_order_relaxed);
+		if (m)
+			pulseAsk.fetch_or(m, std::memory_order_relaxed);
+		wake();
 	}
 
 	// The jack is asked, not copied: the watch table notices the gates have
@@ -228,6 +242,7 @@ struct Trg final : Cartridge, Probe {
 		// trigger as a playhead begins a pass over this TRG (`passes`).
 		configSwitch(OUT_VARIANT_PARAM, 0.f, STEP_OUTS - 1, STEP_OUT, "Output variant", {"OUT", "TRG"});
 		stepJacks(GATE_OUTPUT, OUT_VARIANT_PARAM);
+		configGate(GATE_PARAM);
 		for (int c = 0; c < TRG_RINGS; c++) {
 			configInput(RING_INPUT + c, string::f("Trigger %d", c + 1));
 			configOutput(RING_OUTPUT + c, string::f("Trigger %d", c + 1));
@@ -598,11 +613,20 @@ struct Trg final : Cartridge, Probe {
 		firedWork = fire ? firedWork | m : firedWork & ~m;
 		bloomed.add(m);
 	}
-	/** Ring `c` fired as a pulse button fires: high for its millisecond,
-	ended by `tickPulses`, and bloomed. */
-	void pulseRing(int c, const ProcessArgs& args) {
-		pulseUntil[c] = args.frame + pulseFrames(args.sampleRate);
-		pulsingWork |= 1 << c;
+	/** Ring `c` fired as a pulse button fires, and bloomed: a trigger's
+	millisecond, or as long as my gate pie says of `step`, the samples a
+	cable's rises come apart (`StepMeter`), while a SEQ that knows its step
+	walks me (`stepKnown`); a press or a first rise, the trigger, the hand
+	holding it longer (`tickPulses`). Alone, or under a SEQ picked by hand,
+	no step is known, the pie is not shown, and every pulse is the trigger:
+	a share of a cable's pace is no step a hand can see. */
+	void pulseRing(int c, const ProcessArgs& args, int64_t step = -1) {
+		Fire f;
+		f.frame = args.frame;
+		f.trig = pulseFrames(args.sampleRate);
+		f.step = step > 0 && stepKnown() ? step : INT64_MAX;
+		pulses.fireOne(c, f, gatePercent());
+		restUntil = 0;
 		bloom(1 << c, true);
 	}
 	/** A fresh bloom wherever a playhead strikes a lit ring, as its trigger
@@ -617,7 +641,7 @@ struct Trg final : Cartridge, Probe {
 	"at this step". Walked across, a POLY Seq standing on
 	the whole Trg, a ring is a voice rather than a step, so there its jack
 	fires only lit, as that ring's channel of the Seq's jack does. */
-	void struck(int lane, int sub, int64_t until, uint32_t began, bool again, bool held, bool cycles) override {
+	void struck(int lane, int sub, const Fire& f, uint32_t began, bool again, bool held, bool cycles) override {
 		written(); // a write into me, said here too though `read` says so first
 		const int at = sub < 0 ? (1 << TRG_RINGS) - 1 : 1 << clamp(sub, 0, TRG_RINGS - 1);
 		// Held as gates, the playhead passes over a lit ring and nothing
@@ -625,9 +649,9 @@ struct Trg final : Cartridge, Probe {
 		// at its step.
 		const int lit = maskWork & at;
 		bloom(held ? 0 : lit, true);
-		fireRings(lane, sub < 0 ? lit : at, until, began, again);
+		fireRings(lane, sub < 0 ? lit : at, f, began, again);
 		if (sub < 0 || passes(lane, sub, began, cycles))
-			Cartridge::struck(lane, sub, until, began, again, held, cycles);
+			Cartridge::struck(lane, sub, f, began, again, held, cycles);
 	}
 	/** Whether lane `lane`'s step of serial `began`, on ring `sub`, begins
 	a pass over this TRG walked ring by ring: it arrives from a step outside
@@ -647,11 +671,11 @@ struct Trg final : Cartridge, Probe {
 	it is no second pass. A step re-aimed keeps its serial and so its
 	answer, `Strikes` firing it once. */
 	uint32_t hereBegan[MAX_LANES] = {};
-	uint8_t hereSeen = 0;
-	uint8_t hereLeft = 0; // a bit a lane: stood outside me since its cycle last began on me
+	LaneBits hereSeen = 0;
+	LaneBits hereLeft = 0; // a bit a lane: stood outside me since its cycle last began on me
 	bool passes(int lane, int sub, uint32_t began, bool cycles) {
 		const int l = clamp(lane, 0, MAX_LANES - 1);
-		const uint8_t bit = (uint8_t)(1u << l);
+		const LaneBits bit = (LaneBits)(1u << l);
 		const bool seen = hereSeen & bit;
 		const bool fresh = !seen || hereBegan[l] != began; // a step begun, not one re-aimed
 		const bool one = leadWork && sub == 0;
@@ -660,7 +684,7 @@ struct Trg final : Cartridge, Probe {
 		hereBegan[l] = began;
 		hereSeen |= bit;
 		if (cycles)
-			hereLeft &= (uint8_t)~bit;
+			hereLeft &= (LaneBits)~bit;
 		else if (came && seen)
 			hereLeft |= bit;
 		return came || round;
@@ -668,10 +692,9 @@ struct Trg final : Cartridge, Probe {
 	/** The rings' own jacks fired as the reader fires its own: a pulse on
 	each ring the walk lands on (`struck`), and on a landing re-aimed with no
 	step begun none on a ring that lane already fired for that serial. Set on
-	the jack where it happens, as a pulse is, and ended by the tick
+	the jack where it happens, as a pulse is, and let fall by the tick
 	(`tickRings`). */
-	int64_t ringUntil[TRG_RINGS] = {};
-	int ringFiring = 0; // the rings whose own jack is high
+	Gates<TRG_RINGS> ringPulses;
 	Strikes ringStrikes;
 	/** A ring's own jack set, and `ringHigh` with it, so a wake writes only
 	the jacks whose level moves rather than all sixteen. */
@@ -682,31 +705,29 @@ struct Trg final : Cartridge, Probe {
 		ringHigh ^= 1 << c;
 		outputs[RING_OUTPUT + c].setVoltage(on ? 10.f : 0.f);
 	}
-	void fireRings(int lane, int m, int64_t until, uint32_t began, bool again) {
+	void fireRings(int lane, int m, const Fire& f, uint32_t began, bool again) {
 		// Only a jack with a cable in it has anyone to hear it, and a ring
-		// fired keeps the tick on for its millisecond, at every step now that
-		// a dark ring fires too.
+		// fired keeps the tick on until it falls, at every step now that a
+		// dark ring fires too.
 		for (int c = 0; m >> c; c++)
 			if (((m >> c) & 1) && !outputs[RING_OUTPUT + c].isConnected())
 				m &= ~(1 << c);
 		if (!m)
 			return;
 		m = ringStrikes.take(lane, m, began, again);
+		if (!m)
+			return;
+		ringPulses.fire((uint32_t)m, f, gatePercent());
+		restUntil = 0;
 		for (int c = 0; c < TRG_RINGS; c++)
-			if ((m >> c) & 1) {
-				ringUntil[c] = until;
-				ringFiring |= 1 << c;
-				setRing(c, true);
-			}
+			if ((m >> c) & 1)
+				setRing(c, (ringPulses.mask() >> c) & 1);
 	}
 	void tickRings(const ProcessArgs& args) {
-		if (!ringFiring)
+		if (!ringPulses.any() || !ringPulses.tick(args.frame))
 			return;
 		for (int c = 0; c < TRG_RINGS; c++)
-			if (((ringFiring >> c) & 1) && args.frame >= ringUntil[c]) {
-				ringFiring &= ~(1 << c);
-				setRing(c, false);
-			}
+			setRing(c, (ringPulses.mask() >> c) & 1);
 	}
 	/** And the fade, which is the only part with anywhere to get to on its
 	own: a screen value on the control period. */
@@ -724,45 +745,54 @@ struct Trg final : Cartridge, Probe {
 	}
 	bool flashing() const { return flashLit != 0; }
 
-	/** The pulses asked since the last sample fired, a millisecond each on
-	their own channels, and those whose millisecond is up ended. Set on the
-	jack where they happen, as a pulse is, and kept in `pulsingWork` so a
-	wake's `publishJack` keeps them high. The bloom is a measurement made
-	outside any wake, so it is stored where it is made. */
+	/** The pulses the hand asked since the last sample fired, each on its
+	own channel, a ring the hand still holds kept high until it lets go;
+	and those falling or owed a rise on this sample moved. Set on the jack
+	where they happen, as a pulse is, and kept in `pulses` so a wake's
+	`publishJack` keeps them. The bloom is a measurement made outside any
+	wake, so it is stored where it is made. */
 	void tickPulses(const ProcessArgs& args) {
 		const int asked = taken(pulseAsk, 0);
+		const int hand = relaxed(handHeld);
 		const int n = rings();
-		Output& out = outputs[GATE_OUTPUT];
+		int fired = 0;
 		if (asked && pulsing())
 			for (int c = 0; c < n; c++)
 				if ((asked >> c) & 1) {
 					pulseRing(c, args);
-					if (stepOut() == STEP_OUT)
-						out.setVoltage(TRIG_VOLTS, c);
-					setRing(c, true);
+					fired |= 1 << c;
 					flash[c].store(1.f, std::memory_order_relaxed);
 					firedNow.store(firedWork, std::memory_order_relaxed);
 				}
-		for (int c = 0; c < TRG_RINGS; c++)
-			if (((pulsingWork >> c) & 1) && args.frame >= pulseUntil[c]) {
-				pulsingWork &= ~(1 << c);
-				const float v = c < n && (maskWork >> c) & 1 ? 10.f : 0.f;
-				if (c < n && stepOut() == STEP_OUT)
-					out.setVoltage(v, c);
-				setRing(c, v > 0.f);
-			}
+		pulses.hold((uint32_t)(fired & hand));
+		pulses.release((uint32_t)~hand);
+		if ((pulses.any() && pulses.tick(args.frame)) || fired)
+			writePulses();
 	}
-	/** The rings' flash, and a pulse to end; nothing else of its own. */
-	bool wantsTick() override {
-		return Cartridge::wantsTick() || flashing() || pulsingWork != 0 || ringFiring != 0 || ringsUnread != 0 ||
-		       inUnread;
+	/** OUT's channels and the rings' own jacks as the pulses stand, over
+	the rings lit: alone, as `publishJack` writes them. */
+	void writePulses() {
+		const int n = rings();
+		const int m = (maskWork | (int)pulses.mask()) & ((1 << n) - 1);
+		Output& out = outputs[GATE_OUTPUT];
+		for (int c = 0; c < TRG_RINGS; c++) {
+			const bool on = (m >> c) & 1;
+			if (c < n && stepOut() == STEP_OUT)
+				out.setVoltage(on ? 10.f : 0.f, c);
+			setRing(c, on);
+		}
 	}
-	bool everySample(const ProcessArgs& args) override {
+	/** The rings' flash, and the cables' reads owed; the pulses are asked
+	for by the base (`pulsesTick`). */
+	bool busy() override { return Cartridge::busy() || flashing() || ringsUnread != 0 || inUnread; }
+	bool pulsesTick() override { return pulses.any() || ringPulses.any(); }
+	int64_t pulsesNext(int64_t frame) override { return std::min(pulses.next(), ringPulses.next()); }
+	bool sample(const ProcessArgs& args) override {
 		tickPulses(args);
 		tickRings(args);
 		if ((args.frame % CONTROL_PERIOD) == 0)
 			fadeFlash(args);
-		return Cartridge::everySample(args) || ringsUnread != 0 || inUnread;
+		return ringsUnread != 0 || inUnread;
 	}
 
 	/** A ring written: the button takes the gate, so it is saved and shown
@@ -784,9 +814,9 @@ struct Trg final : Cartridge, Probe {
 	void evaluate(const ProcessArgs& args) override {
 		mode = modeOf();
 		if (isMember())
-			pulsingWork = 0; // a member never pulses: what was high is let go
+			pulses.clear(); // a member never pulses: what was high is let go
 		else
-			ringFiring = 0;  // nor does a Trg alone fire a ring as a Seq would
+			ringPulses.clear(); // nor does a Trg alone fire a ring as a Seq would
 		Cartridge::evaluate(args);
 	}
 
@@ -801,16 +831,16 @@ struct Trg final : Cartridge, Probe {
 		// A trigger on a ring's own cable is a press of the ring: toggling, it flips the ring,
 		// written for itself as a REC take writes (`writeGate`), the pattern
 		// saved and shown and no step of undo; pulsing, it fires the ring in
-		// this same sample, its millisecond ended by `tickPulses` and its
-		// bloom handed the screen in the publish.
+		// this same sample, let fall by `tickPulses` as my gate pie says
+		// and its bloom handed the screen in the publish.
 		const int fired = triggeredRings(ringInWork);
-		const bool pulses = pulsing();
+		const bool pulsed = pulsing();
 		for (int c = 0; fired >> c; c++)
 			if ((fired >> c) & 1) {
-				if (!pulses)
+				if (!pulsed)
 					writeGate(c, !((buttons() >> c) & 1));
 				else
-					pulseRing(c, args);
+					pulseRing(c, args, cableSteps[c].mark(args.frame));
 			}
 		// The converter: a rise on a channel of IN fires that ring as a
 		// pulse button's press does, a ring with its own cable keeping it.
@@ -819,7 +849,7 @@ struct Trg final : Cartridge, Probe {
 		if (converts)
 			for (int c = 0; risen >> c; c++)
 				if ((risen >> c) & 1)
-					pulseRing(c, args);
+					pulseRing(c, args, cableSteps[c].mark(args.frame));
 		maskWork = mask(ringInWork);
 		// Converting, a gate's rise has bloomed as its trigger above, and its
 		// hold shows nothing.
@@ -832,7 +862,7 @@ struct Trg final : Cartridge, Probe {
 	of OUT, gate or pulse; in a block it is high only while a reader's
 	strike holds it (`fireRings`). A ring past the count is silent. */
 	void publishJack() override {
-		const int m = maskWork | pulsingWork;
+		const int m = maskWork | (int)pulses.mask();
 		const int n = rings();
 		jackWidth = n;
 		// Under TRG the variant is the jack.
@@ -841,7 +871,7 @@ struct Trg final : Cartridge, Probe {
 			for (int c = 0; c < n; c++)
 				outputs[GATE_OUTPUT].setVoltage((m >> c) & 1 ? 10.f : 0.f, c);
 		}
-		const int own = (isMember() ? ringFiring : m) & ((1 << n) - 1);
+		const int own = (isMember() ? (int)ringPulses.mask() : m) & ((1 << n) - 1);
 		for (int c = 0, moved = own ^ ringHigh; moved >> c; c++)
 			if ((moved >> c) & 1)
 				setRing(c, (own >> c) & 1);
@@ -866,11 +896,18 @@ struct Trg final : Cartridge, Probe {
 	}
 	/** A value taken into ring `sub`, or every ring from a channel each when
 	`sub` is -1: lit when the channel is at the threshold or above, or turned
-	over when it is and left alone when it is not, flipping. */
+	over when it is and left alone when it is not, flipping. A ring my IN
+	or a Poly's feed holds refuses the take, as a CV's fader under its cable
+	does (`writeTravel`): the cable is what plays there, so a take written
+	under it would wait unheard. A ring with its own cable is its own switch
+	and takes it. */
 	void take(int sub, const Taken& t) override {
 		const int from = sub < 0 ? 0 : sub, to = sub < 0 ? std::min(rings(), t.n) : sub + 1;
 		const int was = mask();
+		const int held = cableIn() ? ~ringsIn() : 0;
 		for (int c = from; c < to; c++) {
+			if ((held >> c) & 1)
+				continue;
 			const bool above = t.v[c - from] >= TRIG_HIGH;
 			if (t.flip) {
 				if (above)
@@ -1295,10 +1332,11 @@ struct TrgRing : ParamWidget, CellPaint<TrgRing>, Stroke, DarkFace {
 
 	/** A stroke with shift held sets how many rings the Trg has, one to
 	sixteen: up the screen for more, down for fewer, a ring every few millimetres of travel wherever
-	the rings are standing, or on the black below them. The cursor is
-	held still as a screen's drag holds it, and the travel counted the way a
-	screen counts it (`Stroke`), so no edge of the window ends the stroke
-	short of sixteen (a window's edge once ended one at fifteen).
+	the rings are standing, or on the black below them. The cursor is held
+	still where a screen's drag holds it (`Stroke::pointerLocks`), and
+	otherwise stays under the hand; either way the travel is the pointer's
+	own on the panel (`Stroke::strokeRaw`), with no mouse sensitivity, so a
+	ring follows the hand at any zoom.
 
 	The whole stroke is this one thing: `begin` on the press, decides which
 	Trgs it sizes (`sizedWith`) and what each began at; `move` on every
@@ -1449,7 +1487,8 @@ struct TrgRing : ParamWidget, CellPaint<TrgRing>, Stroke, DarkFace {
 			lastRack = APP->scene->rack->getMousePos();
 			painted.was.clear();
 			takeOver(g, painted);
-			g->askPulse(ring);
+			g->holdPulse(ring);
+			handOn = g;
 			e.consume(this);
 			return;
 		}
@@ -1463,14 +1502,23 @@ struct TrgRing : ParamWidget, CellPaint<TrgRing>, Stroke, DarkFace {
 		ParamWidget::onButton(e);
 	}
 	void onDragStart(const DragStartEvent& e) override {
-		sizing.locked = sizing.on() && e.button == GLFW_MOUSE_BUTTON_LEFT && settings::knobMode <= settings::KNOB_MODE_LINEAR;
+		sizing.locked = sizing.on() && e.button == GLFW_MOUSE_BUTTON_LEFT && pointerLocks();
 		if (sizing.locked)
 			APP->window->cursorLock();
 		ParamWidget::onDragStart(e);
 	}
 	/** A stroke begun on a pulse button: a pulse on every pulse button it
-	crosses, and no param touched but a Poly's Trg taken over. */
+	crosses, each standing while the hand is on it, and no param touched but
+	a Poly's Trg taken over. `handOn` is the Trg whose ring the hand holds. */
 	bool pulseStroke = false;
+	Trg* handOn = nullptr;
+	void handTo(Trg* t, int r) {
+		if (handOn && handOn != t)
+			handOn->holdPulse(-1);
+		if (t)
+			t->holdPulse(r);
+		handOn = t;
+	}
 	void onDragMove(const DragMoveEvent& e) override {
 		Trg* g = getTrg();
 		if (idle)
@@ -1481,7 +1529,7 @@ struct TrgRing : ParamWidget, CellPaint<TrgRing>, Stroke, DarkFace {
 					Trg* t = r->getTrg();
 					if (t && t->pulseShown() && !r->locked()) {
 						takeOver(t, painted);
-						t->askPulse(r->ring);
+						handTo(t, r->ring);
 					}
 				});
 			ParamWidget::onDragMove(e);
@@ -1502,12 +1550,13 @@ struct TrgRing : ParamWidget, CellPaint<TrgRing>, Stroke, DarkFace {
 			// Not an epsilon: a floor under a divisor, so a zoom Rack never
 			// gives (nought) cannot make the travel infinite.
 			const float zoom = std::max(APP->scene->rackScroll->getZoom(), 0.01f);
-			sizing.move(strokeDelta(e) / zoom);
+			sizing.move(strokeRaw(e) / zoom);
 		}
 		ParamWidget::onDragMove(e);
 	}
 	void onDragEnd(const DragEndEvent& e) override {
 		Trg* g = getTrg();
+		handTo(nullptr, -1); // the hand lifted: a held pulse falls
 		if (sizing.locked) {
 			APP->window->cursorUnlock();
 			sizing.locked = false;
@@ -1590,7 +1639,7 @@ struct TrgPanel : Panel {
 	void draw(const DrawArgs& args) override {
 		drawPlate(args, this, "TRG", -1.f, 0.f, outs.flash.word, outs.flash.weight());
 		drawCaption(args.vg, CX, IN_CAP_Y, outs.inWord(), INK);
-		drawOutBlock(args.vg, BLOCK_Y, BLOCK_H);
+		drawOutBlock(args.vg, BLOCK_Y, BLOCK_H, outs.tabs());
 		drawCaption(args.vg, CX, FOOT_CAP_Y, outs.word(), PALE);
 	}
 };
@@ -1876,6 +1925,20 @@ struct TrgWidget : MemberWidget {
 
 		addOutput(createOutputCentered<OutPort>(mm2px(Vec(CX, FOOT_Y)), module,
 		                                           Trg::GATE_OUTPUT));
+		// The gate pie stands wherever I put out pulses: pulsing, or with a
+		// ring's own jack cabled under a SEQ, whose rings fire at their
+		// steps; and under TRG. Only where a step is known, which alone it
+		// never is (`addGatePie`).
+		plate->outs.pieWhen = [module]() {
+			if (module->pulseMode())
+				return true;
+			if (!module->steppedNow())
+				return false;
+			for (int c = 0; c < TRG_RINGS; c++)
+				if (module->outputs[Trg::RING_OUTPUT + c].isConnected())
+					return true;
+			return false;
+		};
 		plate->outs.add(this, module, Vec(CX, FOOT_Y), Vec(CX, IN_Y), "TRG");
 	}
 };

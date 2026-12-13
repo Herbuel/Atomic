@@ -288,7 +288,8 @@ struct Poly : Gatherer<Poly, GATHER_MAX, GATHER_MAX> {
 		retipChoice();
 		// Each row is named by where it came from, the source by its place
 		// or the cable's channel (`rowFrom`), and its value says where it
-		// goes (`PolyRowQuantity`); a lesson only for a grey row, or, with
+		// goes (`PolyRowQuantity`); a lesson only for a grey row, a SEQ's
+		// arpeggio of another POLY (`rowDoing`), or, with
 		// CVs or TRGs following OUT, for what leaving a row out does to
 		// them.
 		const RowNibbles kinds = relaxed(kindsNow);
@@ -334,6 +335,7 @@ struct Poly : Gatherer<Poly, GATHER_MAX, GATHER_MAX> {
 			const std::string instead = string::f(POLY_ROW_INSTEAD, from.c_str());
 			const char* lesson = replaced ? instead.c_str()
 			                     : !fromJack && relaxed(rgbNow[c]) == REPLACED_RGB ? GATHER_GREY_ROW
+			                     : *rowDoing(c) ? rowDoing(c)
 			                     : !reached ? "" : rowOn(c) ? leaveOut.c_str() : skipped.c_str();
 			retipParam(this, ON_PARAM + c, {name.c_str(), lesson, Gestures{rowOn(c) ? &G_POLY_OUT : &G_POLY_BACK, unpack}});
 			retipOut(this, ROW_OUTPUT + c, {name.c_str(), POLY_ROW_JACK});

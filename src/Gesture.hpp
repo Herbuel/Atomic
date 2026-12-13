@@ -330,23 +330,45 @@ struct RateModeChange : history::ModuleAction {
 menu (a GAP's skin, a Clock's BLEP or PPQN), as one step of undo, as Rack
 takes any change to a module's data: its JSON before `change` and after it.
 Nothing is pushed where nothing moved. The one path every such menu item
-takes. */
+takes, for one module or for several changed together (Eco, set on a
+whole rig at once), which are then one step holding a change for each that
+moved. */
 template <typename F>
-inline void dataChange(Module* m, const std::string& name, F change) {
-	json_t* was = m->toJson();
+inline void dataChange(const std::vector<Module*>& ms, const std::string& name, F change) {
+	std::vector<json_t*> was;
+	for (Module* m : ms)
+		was.push_back(m->toJson());
 	change();
-	json_t* now = m->toJson();
-	if (json_equal(was, now)) {
-		json_decref(was);
-		json_decref(now);
+	std::vector<history::ModuleChange*> moved;
+	for (size_t i = 0; i < ms.size(); i++) {
+		json_t* now = ms[i]->toJson();
+		if (json_equal(was[i], now)) {
+			json_decref(was[i]);
+			json_decref(now);
+			continue;
+		}
+		history::ModuleChange* h = new history::ModuleChange;
+		h->name = name;
+		h->moduleId = ms[i]->id;
+		h->oldModuleJ = was[i];
+		h->newModuleJ = now;
+		moved.push_back(h);
+	}
+	if (moved.empty())
+		return;
+	if (moved.size() == 1) {
+		APP->history->push(moved[0]);
 		return;
 	}
-	history::ModuleChange* h = new history::ModuleChange;
-	h->name = name;
-	h->moduleId = m->id;
-	h->oldModuleJ = was;
-	h->newModuleJ = now;
-	APP->history->push(h);
+	history::ComplexAction* all = new history::ComplexAction;
+	all->name = name;
+	for (history::ModuleChange* h : moved)
+		all->push(h);
+	APP->history->push(all);
+}
+template <typename F>
+inline void dataChange(Module* m, const std::string& name, F change) {
+	dataChange(std::vector<Module*>{m}, name, change);
 }
 
 /** Push an undo step for `pw` from `oldValue` to its current value: a gesture

@@ -1,6 +1,7 @@
 // Atomic, a VCV Rack plugin. Copyright (C) 2026 Jakub Ciupinski.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Engine.hpp"
+#include <cstring>
 
 /** The rig, computed. One member does the work for all of them: the leftmost
 module of the run, the host. It walks the expander pointers once
@@ -56,6 +57,7 @@ void Host::buildWatch() {
 	jacks.clear();
 	knobs.clear();
 	buttons.clear();
+	rests.clear();
 	counts.clear();
 	liveCounts.clear();
 	for (Member* m : members) {
@@ -86,6 +88,8 @@ void Host::buildWatch() {
 			ParamQuantity* q = i < m->paramQuantities.size() ? m->paramQuantities[i] : nullptr;
 			const bool edge = q && !q->randomizeEnabled; // a momentary button: see Watch
 			(edge ? buttons : knobs).push_back(Watch{&m->params[i].value, m->params[i].value, m});
+			if (m->restsOn((int)i))
+				rests.push_back(Watch{&m->params[i].value, m->params[i].value, m});
 		}
 	}
 }
@@ -130,6 +134,31 @@ void Host::retick(bool all) {
 	for (Member* m : members)
 		if (m->subscribed)
 			tickers.push_back(m);
+}
+
+/** A member's own sample, once a frame however many ask for it: the tick, a
+stir, a restart. What it answers. */
+static inline bool tick(Member* m, const Module::ProcessArgs& args) {
+#ifdef ATOMIC_DEV
+	ticked++;
+#endif
+	m->worked = true;
+	m->tickedAt = args.frame;
+	return m->everySample(args);
+}
+
+/** For the quiet check: a member at rest asked anyway, and whether it asked
+for a wake or moved a jack, which a sample it rested through must not. */
+static bool restBroken(Member* m, const Module::ProcessArgs& args) {
+	std::vector<float> before;
+	for (Output& o : m->outputs)
+		before.insert(before.end(), o.voltages, o.voltages + PORT_MAX_CHANNELS);
+	bool broken = tick(m, args);
+	size_t k = 0;
+	for (Output& o : m->outputs)
+		for (int c = 0; c < PORT_MAX_CHANNELS; c++)
+			broken = broken || std::memcmp(&before[k++], &o.voltages[c], sizeof(float)) != 0;
+	return broken;
 }
 
 /** A member the sweep has found moving, marked once however many of its
@@ -216,6 +245,12 @@ void Member::hostOrMoved(const ProcessArgs& args) {
 	const bool slow = (args.frame % CONTROL_PERIOD) == 0;
 	const uint32_t now = topology();
 	const bool moved = now != knownEpoch;
+	if (!moved && host && host->dozes(args.frame)) {
+#ifdef ATOMIC_DEV
+		dozed++;
+#endif
+		return; // Eco's sleep: nothing the rig would do on this sample
+	}
 	if (moved) {
 		knownEpoch = now;
 		// A bypassed module of ours is no member of any rig: it splits the
@@ -245,13 +280,21 @@ void Member::hostOrMoved(const ProcessArgs& args) {
 	// this sample reads a param: the parse's question below, the sweep, a
 	// member's own sample.
 	const bool recalled = host->takeAsk();
+	host->askedNow = recalled;
 	// A member whose setting is a change of the parse has its rig parsed
 	// again, here and nowhere else: no bump, which would ring every other
 	// rig. Asked on the control period while the topology stands; on a
 	// sample it moved `regrouped` has asked the same of the members standing
 	// now, with the params as they were before the ask, so it is asked again
 	// only if an ask was answered.
-	if (moved ? recalled : slow)
+	// And on any sample a Seq's drive cable carries another count of
+	// channels, its playheads (`Seq::headsWanted`): asked here, at the head
+	// of the sample, since a parse falling on that sample for any other
+	// reason reads the count as it stands then, and a reparse is silent.
+	bool counted = false;
+	for (Member* m : host->pooled)
+		counted = counted || m->headsStale();
+	if (moved ? recalled : slow || counted)
 		for (Member* m : host->members)
 			if (m->parseStale()) {
 				host->bond(this); // a fresh table, which stirs the whole rig
@@ -264,9 +307,13 @@ void Member::hostOrMoved(const ProcessArgs& args) {
 	// another of Rack's threads perhaps, could read them before or after
 	// this sample's wake and miss a trigger one sample long (`JackGlow`).
 	// A member none of whose code ran on this sample (`Node::worked`) has
-	// written no jack, and its light is told so.
+	// written no jack, and its light is told so, or, on a sample where such
+	// a light does nothing, not asked at all: an idle rig of ten passed ten
+	// lights a sample for nothing.
+	const bool looks = JackGlow::looksUnwritten(args.frame);
 	for (Member* m : host->members) {
-		m->tickJacks(m, args, m->worked);
+		if (!m->hidden && (m->worked || looks))
+			m->tickJacks(m, args, m->worked);
 		m->worked = false;
 	}
 }
@@ -274,8 +321,11 @@ void Member::hostOrMoved(const ProcessArgs& args) {
 bool Host::regrouped(Member* self) {
 	walked.clear();
 	walked.push_back(self);
-	for (Member* m = bondedRight(self); m; m = bondedRight(m))
+	self->pushHeads(walked, false);
+	for (Member* m = bondedRight(self); m; m = bondedRight(m)) {
 		walked.push_back(m);
+		m->pushHeads(walked, false);
+	}
 	if (walked != members)
 		return true;
 	for (Member* m : walked)
@@ -292,13 +342,50 @@ void Host::bond(Member* self) {
 	jacks.clear();
 	knobs.clear();
 	buttons.clear();
+	rests.clear();
 	counts.clear();
 	liveCounts.clear();
 	knownWiring = 0; // whatever the cables are doing, the table is stale
 	bellKnown = false;
-	members.push_back(self);
+	// The run, and room for the most it can grow to with every playhead a
+	// cable can add (`pushHeads`), so a channel count moving while the patch
+	// plays bonds again and allocates nothing.
+	walked.clear();
+	walked.push_back(self);
 	for (Member* m = bondedRight(self); m; m = bondedRight(m))
+		walked.push_back(m);
+	size_t most = 0, heads = 0, ins = 0, ps = 0;
+	for (Member* m : walked) {
+		const size_t k = 1 + (size_t)m->headsMost();
+		most += k;
+		heads += k - 1;
+		ins += k * m->inputs.size();
+		ps += k * m->params.size();
+	}
+	members.reserve(most);
+	nodes.reserve(most);
+	walked.reserve(most);
+	if (heads > 0) {
+		jacks.reserve(ins * PORT_MAX_CHANNELS);
+		counts.reserve(ins);
+		liveCounts.reserve(ins);
+		knobs.reserve(ps);
+		buttons.reserve(ps);
+		rests.reserve(ps);
+	}
+	driven.clear();
+	driven.reserve(walked.size());
+	pooled.clear();
+	pooled.reserve(walked.size());
+	for (Member* m : walked) {
+		if (heads > 0)
+			m->roomForHeads(most);
 		members.push_back(m);
+		if (m->pushHeads(members, true) > 0)
+			driven.push_back(m);
+		if (m->headsMost() > 0)
+			pooled.push_back(m);
+	}
 	// What was owed is paid by this parse; anything owed after it rings again.
 	for (Member* m : members)
 		m->parseOwed.exchange(false, std::memory_order_acquire);
@@ -310,11 +397,11 @@ void Host::bond(Member* self) {
 	// once for a rig no longer than before: a bond on a hand's change (an
 	// ACROSS flipped) and the fine group worked out after it then allocate
 	// nothing on the audio thread.
-	Member::behindScratch().reserve(members.size());
-	fine.reserve(members.size());
-	stirs.reserve(members.size());
-	tickers.reserve(members.size());
-	restarts.reserve(members.size());
+	Member::behindScratch().reserve(most);
+	fine.reserve(most);
+	stirs.reserve(most);
+	tickers.reserve(most);
+	restarts.reserve(most);
 	tree::build(nodes);
 	// A member whose row is decided by what the parse finds (an Atn standing
 	// alone in its rig, `Atn::standaloneWanted`) asks for another at once, so
@@ -339,8 +426,8 @@ void Host::bond(Member* self) {
 	for (tree::Node* n : nodes)
 		if (n->traits & tree::T_RESTART)
 			restarts.push_back(static_cast<Member*>(n));
-	lines.reserve(restarts.size());
-	linesWas.reserve(restarts.size());
+	lines.reserve(most);
+	linesWas.reserve(most);
 	linesKnown = false;
 	bracketOff = bracketResettable = -1;
 }
@@ -348,16 +435,28 @@ void Host::bond(Member* self) {
 /** Whether the engine rests after this sample, the last of the block it is
 stepping: Rack steps a block and then stands still until the next is asked
 for, and a frame is drawn in between far more often than not, so what stands
-published then is what a screen sees. Asked of the engine stepping me; the
-headless tests step the rigs themselves and say where their block ends
-(`blockLast`). */
+published then is what a screen sees. Asked of the engine stepping me, once
+a block: its frames only move forward, so a frame inside the block last asked
+is in that block still. The headless tests step the rigs themselves and say
+where their block ends (`blockLast`). */
 #ifdef ATOMIC_DEV
 thread_local int64_t blockLast = -1;
+thread_local double predictQuiet = -1.0;
+thread_local bool leanOff = false;
+thread_local long long leanTicked = 0;
+thread_local long long dozed = 0;
+thread_local long long ticked = 0;
+thread_local long long ringPlayed = 0;
 #endif
-static inline bool blockEnds(int64_t frame) {
+bool Host::blockEnds(int64_t frame) {
+	if (frame >= blockFrom && frame < blockTo)
+		return frame + 1 >= blockTo;
 	if (const Context* c = contextGet())
-		if (engine::Engine* e = c->engine)
-			return frame + 1 >= e->getBlockFrame() + e->getBlockFrames();
+		if (engine::Engine* e = c->engine) {
+			blockFrom = e->getBlockFrame();
+			blockTo = blockFrom + e->getBlockFrames();
+			return frame + 1 >= blockTo;
+		}
 #ifdef ATOMIC_DEV
 	return frame >= blockLast;
 #else
@@ -366,6 +465,12 @@ static inline bool blockEnds(int64_t frame) {
 }
 
 void Host::sample(const Module::ProcessArgs& args, bool slow) {
+	dozeUntil = 0;
+	// What the hidden members hear of the members that brought them, before
+	// the table is read or anybody ticks: their jacks are then ordinary
+	// jacks, watched as any are.
+	for (Member* m : driven)
+		m->mirror(slow);
 	const uint32_t wire = wiring();
 	bool fresh = false;
 	if (wire != knownWiring) {
@@ -384,9 +489,8 @@ void Host::sample(const Module::ProcessArgs& args, bool slow) {
 	// A wake asked only for a writer's ramp (`fineTick`) runs only the
 	// readers that play it, and nothing else may have asked.
 	bool coarse = false;
-	for (Member* m : tickers) {
-		m->worked = true;
-		if (m->everySample(args)) {
+	auto ask = [&](Member* m) {
+		if (tick(m, args)) {
 			if (m->fineTick)
 				m->markRamp();
 			else
@@ -394,6 +498,23 @@ void Host::sample(const Module::ProcessArgs& args, bool slow) {
 			wake = true;
 			coarse = coarse || !m->fineTick;
 		}
+	};
+	for (Member* m : tickers)
+		// At rest nothing of its own moves on this sample (`restUntil`),
+		// unless the table is new: a cable that arrived on this sample
+		// stands in it at the volts it came with, and stirs nobody.
+		if (fresh || args.frame >= m->restUntil)
+			ask(m);
+	// A setting a rest stands on has moved: its member is asked after all,
+	// on the sample, as it read the setting itself while it was asked every
+	// sample.
+	for (Watch& w : rests) {
+		const float v = *w.at;
+		if (v == w.last)
+			continue;
+		w.last = v;
+		if (w.owner->subscribed && w.owner->tickedAt != args.frame)
+			ask(w.owner);
 	}
 	// The table, and the buttons beside it, because a press is an edge and
 	// an edge missed is a trigger that never happened.
@@ -413,9 +534,15 @@ void Host::sample(const Module::ProcessArgs& args, bool slow) {
 	bool synced = restartOwed;
 	restartOwed = false;
 	const uint32_t bellNow = rung();
-	if (bellNow != knownBell || !bellKnown) {
+	const bool bell = bellNow != knownBell || !bellKnown;
+	if (bell) {
 		knownBell = bellNow;
 		bellKnown = true;
+		// Eco moved, on, off or an option: every member wakes on this
+		// sample, so none sleeps on through a switch to the exact engine.
+		if (tellEco())
+			for (Member* m : members)
+				stir(m, stirs);
 		for (Member* m : members)
 			if (taken(m->poke)) {
 				m->settingsMove();
@@ -435,6 +562,10 @@ void Host::sample(const Module::ProcessArgs& args, bool slow) {
 		for (size_t i = restarts.size(); i-- > 0;) {
 			Member* r = restarts[i];
 			r->worked = true;
+			// A subscriber at rest is asked first, as it was before its
+			// restart on every sample it was asked.
+			if (r->subscribed && r->tickedAt != args.frame && tick(r, args))
+				r->markDirty();
 			r->onRestart();
 			r->settingsMove();
 			stir(r, stirs);
@@ -463,11 +594,16 @@ void Host::sample(const Module::ProcessArgs& args, bool slow) {
 		m->stirred = false;
 		m->markDirty();
 		wake = true;
-		if (!m->subscribed) {
-			m->worked = true;
-			m->everySample(args);
-		}
+		if (m->tickedAt != args.frame)
+			tick(m, args);
 	}
+	// Under the quiet check a subscriber still at rest, which nothing of
+	// its own has asked on this sample, is asked anyway.
+	if (tree::checkQuiet)
+		for (Member* m : tickers)
+			if (m->tickedAt != args.frame && restBroken(m, args) && tree::quietBroken++ < 5)
+				fprintf(stderr, "checkQuiet: %s %d at rest had something to say at frame %lld\n", m->nodeName().c_str(),
+				        m->place + 1, (long long)args.frame);
 	if (!wake) {
 		// The run of wakes has ended on a late one: its look, now.
 		if (looksOwed) {
@@ -477,14 +613,19 @@ void Host::sample(const Module::ProcessArgs& args, bool slow) {
 		if (slow)
 			retick(true); // a wake asks after it instead
 		bracketLines(args); // a comparison owed by a wake that came before it was due
+		dozeUntil = dozeFrom(args);
 		return;
 	}
 
+	// Eco's prediction: any touch ends it here, on the sample it is seen.
+	predict(args, fresh || synced || bell || askedNow || !stirs.empty() || !ran);
 	// A sample that swept no knob, rebuilt no table and took no reset: what
 	// it marked is all that moved. Then a wake asked for the ramps alone is
 	// the fine group's, and one asked for more still leaves each node its
 	// own answer to whether more than its ramp moved (`tree::evaluate`).
-	const bool plain = ran && !fresh && !synced && !slow;
+	// Predicting, the control period's sweep that found nothing moved (else
+	// it would have ended the prediction above) is such a sample too.
+	const bool plain = ran && !fresh && !synced && (!slow || predicting);
 	const bool fineOnly = plain && !coarse && stirs.empty();
 	if (fineOnly && fineStale) {
 		fineStale = false;
@@ -499,16 +640,114 @@ void Host::sample(const Module::ProcessArgs& args, bool slow) {
 	// every wake as it always did, the first wake of a run does, and nothing
 	// is owed when the engine rests or when the control period's own
 	// measurements are taken on the sample after its last.
-	const bool late = args.frame == wokeAt + 1 && (args.frame + 1) % Member::CONTROL_PERIOD != 0 && !blockEnds(args.frame);
+	// Predicting, the screens are handed a look every `DOZE_LOOK` samples
+	// instead, and still whenever the engine rests, and the run coasts
+	// between.
+	const int look = predicting ? DOZE_LOOK : Member::CONTROL_PERIOD;
+	const bool late = args.frame == wokeAt + 1 && (args.frame + 1) % look != 0 && !blockEnds(args.frame);
 	wokeAt = args.frame;
 	looksOwed = late;
-	if (tree::evaluate(nodes, args, fineOnly, plain, late))
+	// A wake that is not late evaluates, and what it leaves may coast.
+	if (!late)
+		coastHeld = false;
+	// Predicting, a wake that could not coast holds back only itself: its
+	// walks cross a place or land many times a look, each one sample's
+	// evaluation, and the run coasts again on the next.
+	if (tree::evaluate(nodes, args, fineOnly, plain, late, predicting ? nullptr : &coastHeld))
 		fineStale = true;
 	linesOwed = true;
 	bracketLines(args);
 	// A wake is what changes who has state to advance: a clock told to run,
 	// a glide set going, a pulse just fired.
 	retick(!plain);
+}
+
+bool Host::tellEco() {
+	bool on = false;
+	EcoOpts opts = 0;
+	for (Member* m : members) {
+		on = on || m->ecoCarried.load(std::memory_order_relaxed);
+		opts |= m->ecoOptsCarried.load(std::memory_order_relaxed);
+	}
+	bool moved = false;
+	for (Member* m : members) {
+		moved = moved || m->ecoRig != on || m->ecoOptsRig != opts;
+		m->ecoRig = on;
+		m->ecoOptsRig = opts;
+	}
+	return moved;
+}
+
+/** Whether my rig predicts on this sample: in Eco with the prediction on,
+and nothing touched for `QUIET_SECONDS`, so a hand dragging a knob a frame
+at a time, or a cable being patched, never leaves the exact engine between
+two of its moves, and the rig settles into the prediction a moment after the
+hand has gone. The members hear only when it flips. */
+void Host::predict(const Module::ProcessArgs& args, bool touched) {
+	bool now = false;
+	if (!members.empty() && members[0]->ecoOn(ECO_PREDICT)) {
+		if (touched)
+			quietFrom = args.frame;
+		double quiet = QUIET_SECONDS;
+#ifdef ATOMIC_DEV
+		if (predictQuiet >= 0.0)
+			quiet = predictQuiet;
+#endif
+		now = (double)(args.frame - quietFrom) >= quiet * (double)args.sampleRate;
+	}
+	if (now == predicting)
+		return;
+	predicting = now;
+	coastHeld = false;
+	bool lean = now;
+#ifdef ATOMIC_DEV
+	lean = lean && !leanOff;
+#endif
+	for (Member* m : members) {
+		m->predictNow = now;
+		m->leanNow = lean;
+	}
+}
+
+/** Eco's sleep (`ECO_SLEEP`, notes/eco-ledger.md), asked at the end of a
+sample that woke nobody: the frame up to which a sample whose tables stand
+does nothing. Every subscriber resting past it (`restUntil`), so no tick is
+asked; before the next control period, whose sweep and lights' look are a
+sample of the rig's, and never the sample after a look, which the lights
+also see (`JackGlow::looksUnwritten`); before a comparison owed to the
+bracket falls due; and nothing a member's sample brings, no hidden member
+to mirror, no restart and no look owed. Not under the quiet check, which
+asks every resting member on every sample and must find it so. */
+int64_t Host::dozeFrom(const Module::ProcessArgs& args) const {
+	static_assert(JackGlow::JACK_LOOK == Member::CONTROL_PERIOD, "the lights' look is the control period's sample");
+	const int64_t f = args.frame;
+	if (tree::checkQuiet || members.empty() || !members[0]->ecoOn(ECO_SLEEP) || !driven.empty() || restartOwed || looksOwed ||
+	    f % Member::CONTROL_PERIOD == 0)
+		return 0;
+	int64_t until = f - f % Member::CONTROL_PERIOD + Member::CONTROL_PERIOD;
+	for (const Member* m : tickers)
+		until = std::min(until, m->restUntil);
+	if (linesOwed)
+		until = std::min(until, linesDue);
+	return until;
+}
+
+/** Whether a sample is the rig's to sleep through (`dozeUntil`): before the
+frame, and nothing the host watches moved since the sample that said so,
+no cable, no bell, no RIG's ask, no jack, button or channel count, no
+setting a rest stands on. What moved is left to the sample's own sweep,
+which takes it as ever. */
+template <typename W>
+static bool stands(const std::vector<W>& table) {
+	for (const W& w : table)
+		if (*w.at != w.last)
+			return false;
+	return true;
+}
+bool Host::dozes(int64_t frame) const {
+	return frame < dozeUntil && wiring() == knownWiring && rung() == knownBell &&
+	       !(recaller && (askOwed || relaxed(recaller->askedNow) != askTaken)) && stands(rests) && stands(jacks) &&
+	       stands(buttons) && stands(liveCounts);
 }
 
 /** The SYNC on the bracket is only a light, so the walks are compared at most

@@ -483,8 +483,14 @@ struct RateMode {
 	std::atomic<bool> rateFree{false};
 	virtual ~RateMode() {}
 	bool rateFreeSet() const { return rateFree.load(std::memory_order_relaxed); }
-	void setRateFree(bool f) { rateFree.store(f, std::memory_order_relaxed); }
-	void rateModeToJson(json_t* rootJ) { json_object_set_new(rootJ, "rateFree", json_boolean(rateFreeSet())); }
+	void setRateFree(bool f) {
+		rateFree.store(f, std::memory_order_relaxed);
+		rateModeMoved();
+	}
+	/** Told after every setting of the mode, from whichever thread set it. */
+	virtual void rateModeMoved() {}
+	/** Written as `free`, a reading of the mode the caller's save is made from. */
+	static void rateModeToJson(json_t* rootJ, bool free) { json_object_set_new(rootJ, "rateFree", json_boolean(free)); }
 	void rateModeFromJson(json_t* rootJ) {
 		json_t* f = json_object_get(rootJ, "rateFree");
 		setRateFree(f && json_boolean_value(f));

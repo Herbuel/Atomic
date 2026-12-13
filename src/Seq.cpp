@@ -1,7 +1,8 @@
 // Atomic, a VCV Rack plugin. Copyright (C) 2026 Jakub Ciupinski.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "HeadBase.hpp"
-#include <optional>
+
+#include <memory>
 
 /** Seq, the playhead: walks the block of cartridges to its left on a clock and
 sounds the step it stands on at OUT, and alone is an arpeggiator. */
@@ -155,6 +156,7 @@ struct Seq final : Member, Head, Probe, RateMode {
 		OVER_PARAM,         // outside hertz, the jack worked out four times over: the diode on the right under OUT, the same
 		OVER_HZ_PARAM,      // under a Clock in hertz, Oversampling's diode there, on by default
 		PULSE_PARAM,        // what the pulse jack over OUT sends, EOC, STEP or TIE (`PulseJack`), the arrows round it
+		GATE_PARAM,         // the gate pie over the pulse jack, how long its pulses stand (`configGate`)
 		PARAMS_LEN
 	};
 	enum InputId {
@@ -208,12 +210,13 @@ struct Seq final : Member, Head, Probe, RateMode {
 	bool gateWide = false; // and whether they are the rings of one Trg, across
 	int gateRings = GATE_CHANNELS; // and how many rings that Trg has
 	bool gateHeld = false; // and whether the block's leftmost holds them as gates rather than firing them (`pulsesSteps`)
-	int firedMask = 0;      // the rings lit as the step landed: the channels pulsing
-	int64_t firedUntil = -1; // and until when
-	// The last sample a step of mine fired, re-aimed landings aside, the one
-	// before it, and the trigger length worked out for the sample
+	int gatePulse = GATE_DEFAULT; // and its gate pie, how long a ring fired stands (`gatePercent`)
+	Gates<TRG_RINGS> fired; // the rings lit as the step landed, a channel each, as pulses
+	// The last sample a step of mine fired, re-aimed landings aside, the two
+	// before it, and the pulse length worked out for the sample
 	// `fireLenAt` (`fireFrames`), re-aimed or not.
-	int64_t lastFireAt = -1, prevFireAt = -1, fireLenAt = -1, fireLen = 0;
+	int64_t lastFireAt = -1, prevFireAt = -1, fireBefore = -1, fireLenAt = -1;
+	Fire fireLen;
 	bool fireLenReaimed = false;
 	// What the plate and the screens read: worked out through the wake into
 	// the plain fields below, and stored into the atomics at the end of it
@@ -335,6 +338,8 @@ wake every sample. Plain fields, the engine's. */
 	std::atomic<int> slewNow{0}; // what the slew does to the jack (`SlewMode`), the lamp at the OUT shown unless nothing
 	std::atomic<bool> overQntNow{false}; // walking Qnts: the IN jack is QNT IN
 	std::atomic<bool> outPoly{false}; // POLY under the jack, not OUT
+	// My playheads and the voices of theirs OUT cut at sixteen, for the words.
+	std::atomic<int> headsNow{1}, cutNow{0};
 	std::atomic<bool> gatesNow{false}; // walking Trgs, for the switch
 	std::atomic<bool> heldNow{false}; // and their block holding its lit steps as gates (`gateHeld`), for OUT's name
 	std::atomic<bool> overCVNow{false}; // walking CVs, Atns or Qnts: the blocks PREVIEW means something over
@@ -393,6 +398,7 @@ wake every sample. Plain fields, the engine's. */
 	int preWithin = 0;
 	bool silentWork = false; // armed and playing on the step last sounded, for `rampsFine`
 	int64_t nextDue = -1;
+	bool startLapses = false; // the last whole wake's place was a start's, exempt from the closed top (`Placing::lapses`)
 	bool rampsFine = false; // the writer's ramp is moving and a reader plays it every sample
 	// The band-limited edges (`bandLimit`): one a channel, the channels they
 	// were for, the frame last written, the walk as it stood there, each
@@ -412,10 +418,22 @@ wake every sample. Plain fields, the engine's. */
 	// down, a channel each; the curve the last frame stood on, the way it was
 	// read and the parse it belonged to; and whether the last frame was
 	// oversampled.
-	Blep bleps4[PORT_MAX_CHANNELS];
-	Decimate4 down[PORT_MAX_CHANNELS];
+	struct Over4 {
+		Blep edges;
+		Decimate4 down;
+	};
+	// Every channel's, eighteen kilobytes, kept out of line: held inline it
+	// stood between the fields a wake reads every sample, and every rig with
+	// a Seq paid for sixteen channels' filters it mostly never runs.
+	std::unique_ptr<Over4[]> over4{new Over4[PORT_MAX_CHANNELS]()};
 	const Cartridge* blepCurve = nullptr;
 	bool blepFlip = false, blepOver = false;
+	// Eco's shortcut while the oversampled jack runs on a straight line
+	// (`EcoLine`, `ecoOnLine`), mono alone.
+	EcoLine ecoLine;
+	// And the ring after an edge on that line, read from a table while the
+	// voice plays it (`EcoRing`, `ecoRingFrame`).
+	EcoRing ecoRing;
 	// Oversampled under PHASE: the jack's volts at four times the rate
 	// (`PhaseUp4`), heard every sample; the place the walk stood on before
 	// the turn the last whole wake, so the points between move it straight;
@@ -450,6 +468,7 @@ wake every sample. Plain fields, the engine's. */
 	bool slewOnWork = false;
 	bool blepWork = true;
 	bool overWork = true;
+	bool controlWork = false; // Eco's control rate holds my walk (below)
 	/** Under a Clock in hertz (`choiceIn`): the count's word, read at the
 	census into `hertzWas` and published with the rest of the wake. */
 	std::atomic<bool> hertzNow{false};
@@ -458,6 +477,154 @@ wake every sample. Plain fields, the engine's. */
 	on, unless the slew acts, the choice made, a scene or a patch having lit
 	both (`slewInForce`). */
 	bool bandHere() { return !(slewOnWork && slewModeWork != SLEW_NONE) && (blepWork || overWork); }
+	/** Eco's control rate (`ECO_CONTROL`, notes/eco-ledger.md): my ramp is
+	modulation, a walk on its own time slower than `CONTROL_STEPS` steps a
+	second, or one under a PHASE that moves in stairs, as a held Seq's jack
+	does, so the walk's along is read afresh only `CONTROL_EVERY` frames
+	after it last was (`freshAt`) and stands between: the ramp's own wake is
+	not asked inside the stair (`stairHeld`), and a wake that runs me for
+	another node's sake plays the along the last stair read (`fineAgain`).
+	The stair counts from my last read and not from a grid of the engine's
+	frames, because a whole wake reads afresh: a CRV of mine bent by a held
+	Seq's cable wakes me a sample after that Seq's stair, and a grid would
+	then have me read a fresh along against a curve a stair old on the
+	sample before, the two out of step by a stair; counted from the read,
+	my next stair falls where that cable moves again. Held Seqs born
+	together read together, so the rig's wakes stay few. A landing, a pulse,
+	a jack, a click or a setting of mine is a whole wake on its own sample as
+	ever, so no step, trigger or touch moves; what moves is the ramp between,
+	a stair of up to `CONTROL_EVERY` frames. A walk at audio rate, one under
+	a PHASE moving every sample, or one turned by a Clock's PHASE or a
+	rate's cable plays every sample. Held, the jack is not band-limited:
+	BLEP and Oversampling act on edges and curves faster than a stair can
+	follow, and fed one frame a stair the decimator would lag the jack by
+	three stairs. Decided at the census, from the walk the last wake left; a
+	change of speed is a wake of its own, and the next decides again. */
+	static constexpr int CONTROL_EVERY = ECO_STAIR;
+	static constexpr int CONTROL_STEPS = 20;
+	bool slowWalk(float sampleRate) const {
+		return wr.period > 0.0 && wr.num > 0 && wr.period * wr.den * CONTROL_STEPS >= (double)wr.length() * sampleRate;
+	}
+	/** A walk on its own time faster than that, whatever stands in PHASE:
+	a PHASE standing still says the turn moves in stairs, never that the
+	walk under it does, so an audio-rate walk under a still PHASE plays
+	every sample as it does with none. */
+	bool fastWalk(float sampleRate) const { return wr.period > 0.0 && wr.num > 0 && !slowWalk(sampleRate); }
+	/** A frame inside the stair of a held walk, no slew gliding: the stair
+	stands. */
+	bool stairNow(int64_t frame) const {
+		return controlWork && blepTail == 0 && slewLeft == 0 && frame - freshAt < stairFrames() && frame < turnDue;
+	}
+	/** Eco's long stairs (`ECO_LONG`, notes/eco-ledger.md): a held walk's
+	stair is `ECO_LONG_STAIR` frames, four of Control rate's, and the along
+	it holds is read at the stair's middle (`stairAhead`), so the jack is
+	off exact by what the curve moves in half a long stair either way, where
+	Control rate's own stair stands a whole stair behind it. A whole wake
+	reads where it stands, so that a landing, a touch or a child moved is
+	heard on its sample as ever; the stair it begins is half as long and
+	stands behind, off by the same. */
+	bool freshWhole = false; // the last fresh read was a whole wake's
+	int stairFrames() const { return !ecoOn(ECO_LONG) ? CONTROL_EVERY : freshWhole ? ECO_LONG_STAIR / 2 : ECO_LONG_STAIR; }
+	/** The walk's along read afresh on `frame`, a stair of its own begun. */
+	void readFresh(int64_t frame, bool whole) {
+		freshAt = frame;
+		freshWhole = whole;
+	}
+	/** Where a fine read of a held walk reads its along: under long stairs
+	the middle of its stair, as the walk will stand there, where its ramp
+	alone carries it that far with no event of the writer's on the way;
+	else `now`. */
+	Writer::Seen stairAhead(int64_t frame, const Writer::Seen& now) {
+		const int64_t mid = frame + ECO_LONG_STAIR / 2;
+		Writer::Seen ahead;
+		if (!ecoOn(ECO_LONG) || !controlWork || (nextDue >= 0 && mid >= nextDue) || !rampAloneAt(mid, ahead))
+			return now;
+		return ahead;
+	}
+	/** Under a PHASE turn with a fraction, the playhead lands on its next
+	step where the walk's along reaches one less that fraction, inside the
+	writer's step and not at a pulse: a landing, so a whole wake on its own
+	sample, and a held stair ends on it (`stairNow`, `sleepUntil`). Held, it
+	waited for the next stair, a Trg's ring firing up to 15 samples late
+	(the fuzzer's reparse invariant with every option on, sim/ecoreparse.hpp,
+	where a reparse's whole wake read it on time). The turn is the last
+	wake's (`lastBy`), since PHASE moving is a wake of its own. A writer's
+	own landing inside the stair is its own wake already.
+
+	Found by halving the stair rather than asking the writer each frame of
+	it, which a Seq under PHASE did at every wake: the first frame on which
+	the walk has left its step or reached the turned one. Both only grow
+	with the frame, the step a count the writer never takes back and the
+	along rising through a step, so the first frame halving finds is the
+	first a frame-by-frame look finds (held so by `dueTurnScan` under the
+	quiet check). */
+	int64_t turnDue = INT64_MAX;
+	void dueTurn(int64_t frame) {
+		turnDue = INT64_MAX;
+		if (!controlWork || lastBy == 0.0)
+			return;
+		const Turn t = Turn::of(lastBy);
+		const Writer::Seen now = wr.at(frame);
+		if (t.frac == 0.0) {
+			// A closed top, a turn of exactly whole cycles forward with the
+			// walk on a step's start, stands at the end of the turn, the step
+			// before (`Placing::closedTop`); the step itself comes the frame
+			// the walk leaves nought, the next one if it moves at all, not a
+			// stair later. One wake a landing, and only at exactly 10 V.
+			if (now.along == 0.0 && cycle > 0 && t.whole > 0 && t.whole % cycle == 0) {
+				const Writer::Seen next = wr.at(frame + 1);
+				if (next.step != now.step || next.along != 0.0)
+					turnDue = frame + 1;
+			}
+			return;
+		}
+		if (reachesOne(now.along, t.frac))
+			return; // the turned step reached already: its next comes with the writer's
+		auto ends = [&](int64_t f, Writer::Seen& s) {
+			s = wr.at(f);
+			return s.step != now.step || reachesOne(s.along, t.frac);
+		};
+		// Not yet ended on `frame`, so the first frame that has lies in
+		// (good, bad], when it lies in the stair at all.
+		int64_t good = frame, bad = frame + stairFrames() - 1;
+		Writer::Seen atBad;
+		if (bad > good && ends(bad, atBad)) {
+			Writer::Seen s;
+			while (bad - good > 1) {
+				const int64_t mid = good + (bad - good) / 2;
+				if (ends(mid, s)) {
+					bad = mid;
+					atBad = s;
+				}
+				else
+					good = mid;
+			}
+			if (atBad.step == now.step)
+				turnDue = bad;
+		}
+#ifdef ATOMIC_DEV
+		if (tree::checkQuiet && dueTurnScan(frame, now, t) != turnDue && tree::quietBroken++ < 5)
+			fprintf(stderr, "checkQuiet: %s's turn due by halving at %lld, by every frame at %lld\n", nodeName().c_str(),
+			        (long long)turnDue, (long long)dueTurnScan(frame, now, t));
+#endif
+	}
+#ifdef ATOMIC_DEV
+	/** `dueTurn` asked of every frame of the stair in turn: what halving it
+	must find. */
+	int64_t dueTurnScan(int64_t frame, const Writer::Seen& now, const Turn& t) const {
+		for (int64_t f = frame + 1; f < frame + stairFrames(); f++) {
+			const Writer::Seen s = wr.at(f);
+			if (s.step != now.step)
+				return INT64_MAX;
+			if (reachesOne(s.along, t.frac))
+				return f;
+		}
+		return INT64_MAX;
+	}
+#endif
+	/** A ramp's wake held back on this frame: nothing but the ramp asks it,
+	and the stair stands. */
+	bool stairHeld(int64_t frame) const { return rampsFine && stairNow(frame); }
 	/** Slew, on the lamp at the OUT: a micro slew that takes the click off a
 	step's jump, for an envelope built of steps or a CV whose sharp corner
 	another module would hear, not a musical glide. Two params, so both are
@@ -560,9 +727,10 @@ wake every sample. Plain fields, the engine's. */
 	int slewAt = 0;
 	int64_t slewFrame = -1;
 	int slewLeft = 0;
-	json_t* dataToJson() override {
+	uint64_t settingsKey() override { return rateFreeSet(); }
+	json_t* settingsJson(uint64_t key) override {
 		json_t* rootJ = json_object();
-		rateModeToJson(rootJ);
+		rateModeToJson(rootJ, key);
 		return rootJ;
 	}
 	void dataFromJson(json_t* rootJ) override {
@@ -610,6 +778,15 @@ wake every sample. Plain fields, the engine's. */
 	int soundedWithin = 0, soundedLookedPos = -1, soundedLookedCount = -1;
 	uint32_t soundedLookedSerial = UINT32_MAX;
 	int64_t heardPlace = 0;   // the turned place the jack sounded at the last wake, under a phase
+	// The last frame PHASE stood still, for Eco's control rate
+	// (`controlWork`): a PHASE moving every sample for longer than a stair
+	// is played every sample, one moving in stairs, as a held Seq's jack
+	// does, is held with them.
+	int64_t phaseStillAt = INT64_MIN / 2;
+	bool phaseStairs(int64_t frame) const { return frame - phaseStillAt <= CONTROL_EVERY; }
+	/** The frame my walk's along was last read afresh, by a whole wake, a
+	fine one or a coast (`stairNow`). */
+	int64_t freshAt = INT64_MIN / 2;
 	// PHASE as the readers hear it, the jack's volts on time, as the walk's
 	// landing is.
 	float phaseHeard = 0.f;
@@ -623,7 +800,7 @@ wake every sample. Plain fields, the engine's. */
 	bool resetByHand = false; // and the reset was the double click, not the jack
 	int jumpAsked = -1;
 	bool synced = false;
-	Pulse trig; // the pulse jack's pulse, as its variant says (`PulseJack`)
+	Gates<1> trig; // the pulse jack's pulse, as its variant says (`PulseJack`)
 	/** TIE's memory: what OUT sounded as each step landed, so a landing on
 	the voltages of the step before it sends no pulse. A landing re-aimed
 	inside its window is held against the landing before the one it
@@ -691,6 +868,15 @@ wake every sample. Plain fields, the engine's. */
 			return;
 		keptFrom = now;
 		keptStep = to;
+		// A ghost's POS is its own, no param of Rack's and in no undo: it
+		// lands at once, where a write through my owner's ring would be
+		// dropped (a ghost has no id), and the owner's never reaches it
+		// (`mirror`), so each playhead keeps its own step undriven.
+		if (owner) {
+			params[STEP_PARAM].value = (float)to;
+			return;
+		}
+		stepPosted = (float)to;
 		postWrite(STEP_PARAM, (float)to, name, performed);
 	}
 
@@ -861,8 +1047,13 @@ wake every sample. Plain fields, the engine's. */
 		configInput(CLOCK_INPUT, "External clock");
 		retipIn(this, CLOCK_INPUT, {"External clock", ""});
 		configSwitch(PULSE_PARAM, 0.f, PULSE_JACKS - 1, PULSE_EOC, "Pulse jack", {"EOC", "STEP", "TIE"});
+		configGate(GATE_PARAM, G_GATE_SEQS);
 		configOutput(STEP_OUTPUT, "End of cycle");
 		configOutput(CV_OUTPUT, "Sequence");
+		cvJack = &outputs[CV_OUTPUT];
+		pulseOut = &outputs[STEP_OUTPUT];
+		// Always cabled, as Rack would see them: a write's channels hold.
+		ownCv.channels = ownPulse.channels = 1;
 	}
 
 	/** A Seq is two modules: a playhead over the block to its left, and, with
@@ -955,19 +1146,28 @@ wake every sample. Plain fields, the engine's. */
 		retipParam(this, MODE_PARAM, {"Mode", lesson,
 		                              Gestures{&G_MODE_NEXT, shownMode == MODE_PLAY ? &G_MODE_SHIFT_HALT : &G_MODE_PLAY,
 		                                       halted ? &G_MODE_CMD_PLAY : &G_MODE_HALT}});
-		// RESET by what it does where the SEQ stands (Writer.hpp, `reset`,
-		// `arm`, `sound`): clocked, an arm, step one waiting for the next
-		// pulse, and in ONCE that pulse starts a pass; in HALT step one at
-		// once, sounded; with nothing clocking it, step one, which needs no
-		// lesson.
+		// The jack by what it does where the SEQ stands, its caption's word
+		// spelt out (SeqParts.hpp): under a Clock in hertz a sync, step one
+		// at once and walked on from there, a spent ONCE pass included
+		// (Writer.hpp, `restart`), but under a stopped Clock, which has no
+		// period to walk on and so waits for RUN's pulse; elsewhere a reset,
+		// clocked an arm, step one waiting for the next pulse, and in ONCE
+		// that pulse starts a pass; in HALT step one at once, sounded; with
+		// nothing clocking it, step one, which needs no lesson.
+		const bool hz = relaxed(hertzNow);
+		const char* const name = hz ? "Sync" : "Reset";
 		if (halted)
-			retipIn(this, RESET_INPUT, {"Reset", "In HALT, a trigger plays step one at once."});
+			retipIn(this, RESET_INPUT, {name, "In HALT, a trigger plays step one at once."});
+		else if (hz)
+			retipIn(this, RESET_INPUT, {name, shownMode == MODE_ONCE
+			                                      ? "A trigger starts a pass at once, a hard sync; a stopped CLK waits for its next pulse."
+			                                      : "A trigger plays step one at once, a hard sync; a stopped CLK waits for its next pulse."});
 		else if (slavedShown())
-			retipIn(this, RESET_INPUT, {"Reset", shownMode == MODE_ONCE
-			                                          ? "A trigger arms step one, and the next clock pulse starts a pass."
-			                                          : "A trigger arms step one, to play on the next clock pulse."});
+			retipIn(this, RESET_INPUT, {name, shownMode == MODE_ONCE
+			                                      ? "A trigger arms step one, and the next clock pulse starts a pass."
+			                                      : "A trigger arms step one, to play on the next clock pulse."});
 		else
-			retipIn(this, RESET_INPUT, {"Reset", ""});
+			retipIn(this, RESET_INPUT, {name, ""});
 	}
 
 	/** The step screen. */
@@ -1005,10 +1205,16 @@ wake every sample. Plain fields, the engine's. */
 		else if (alone) {
 			retipIn(this, IN_INPUT, {"Poly", relaxed(polyArpNow) ? SEQ_ARP_POLY_LESSON : SEQ_ARP_LESSON});
 		}
-		else if (gates)
-			retipIn(this, IN_INPUT, {"Record", "Patch triggers here to record them, quantized to the nearest step."});
-		else
-			retipIn(this, IN_INPUT, {"Record", "What arrives here is written into the step under the playhead."});
+		else {
+			// Several playheads each record a channel of their own
+			// (`recChannel`): said, so a poly cable here is not taken for
+			// chords, nor a mono one for the first playhead's alone. Across
+			// Trgs the channels are the rings, and that is said nowhere new.
+			const bool heads = relaxed(headsNow) > 1 && !(gates && across());
+			const char* lesson = gates ? "Patch triggers here to record them, quantized to the nearest step."
+			                           : "What arrives here is written into the step under the playhead.";
+			retipIn(this, IN_INPUT, {"Record", (std::string(lesson) + (heads ? REC_HEADS_WORDS : "")).c_str()});
+		}
 	}
 
 	/** The lamp and the diodes. */
@@ -1059,40 +1265,45 @@ wake every sample. Plain fields, the engine's. */
 		// cycle begins, the first included (`startOne`), the surprise in its
 		// name; a trigger's length goes unsaid.
 		const PulseJack pj = pulseJack();
+		// Several playheads, one a channel of the drive (`headsWanted`): the
+		// pulse jack a channel each, OUT their voices one after another.
+		const int heads = relaxed(headsNow);
+		const std::string each = heads > 1 ? " One channel a playhead." : "";
 		if (pj == PULSE_STEP)
-			retipOut(this, STEP_OUTPUT, {"Step", "Triggers each time the step changes."});
+			retipOut(this, STEP_OUTPUT, {"Step", ("Triggers each time the step changes." + each).c_str()});
 		else if (pj == PULSE_TIE)
-			retipOut(this, STEP_OUTPUT, {"Tie", "Triggers each time the step changes to another voltage, so a repeated note is tied."});
+			retipOut(this, STEP_OUTPUT, {"Tie", ("Triggers each time the step changes to another voltage, so a repeated note is tied." + each).c_str()});
 		else
-			retipOut(this, STEP_OUTPUT, {"End of cycle", "Named by convention: it fires as each cycle begins, the first one included."});
+			retipOut(this, STEP_OUTPUT, {"End of cycle", ("Named by convention: it fires as each cycle begins, the first one included." + each).c_str()});
 		// Named as the caption under it reads (`SeqPanel`), TRIG or GATE,
 		// POLY or OUT, and said by what it carries, with no unit.
 		const bool held = heldShown();
 		const char* outName = triggersShown() ? held ? "Gate" : "Trigger" : poly ? "Poly" : "Sequence";
+		const char* lesson;
 		if (across)
-			retipOut(this, CV_OUTPUT, {outName, held ? "High on each lit trigger's channel while the playhead stands on its step."
-			                                         : "Fires the lit triggers of the step under the playhead, each on its own channel."});
+			lesson = held ? "High on each lit trigger's channel while the playhead stands on its step."
+			              : "Fires the lit triggers of the step under the playhead, each on its own channel.";
 		else if (gates)
-			retipOut(this, CV_OUTPUT, {outName, held ? "High while the playhead stands on a lit step, lit steps side by side one gate."
-			                                         : "Fires as the playhead lands on a lit step."});
+			lesson = held ? "High while the playhead stands on a lit step, lit steps side by side one gate."
+			              : "Fires as the playhead lands on a lit step.";
 		else if (poly)
-			retipOut(this, CV_OUTPUT, {outName, "The step's lit keys as a chord, each on its own channel."});
+			lesson = "The step's lit keys as a chord, each on its own channel.";
 		// Over Atns, what each gives (`AtnCarry`): a block carrying nothing
 		// is a switch of offsets, and says so.
 		else if (fadeShown())
-			retipOut(this, CV_OUTPUT, {outName, offsetsOnly() ? "The offset of the ATN under the playhead, crossfading into the next across its step."
-			                                                  : "The ATN under the playhead, crossfading into the next across its step."});
+			lesson = offsetsOnly() ? "The offset of the ATN under the playhead, crossfading into the next across its step."
+			                       : "The ATN under the playhead, crossfading into the next across its step.";
 		else if (relaxed(overAtnNow))
-			retipOut(this, CV_OUTPUT, {outName, offsetsOnly() ? "The offset of the ATN under the playhead."
-			                                    : relaxed(atnCarryNow) == CARRY_MIXED
-			                                        ? "The signal of the ATN under the playhead, or its offset where it has none."
-			                                        : "The signal of the ATN under the playhead."});
+			lesson = offsetsOnly() ? "The offset of the ATN under the playhead."
+			         : relaxed(atnCarryNow) == CARRY_MIXED ? "The signal of the ATN under the playhead, or its offset where it has none."
+			                                               : "The signal of the ATN under the playhead.";
 		else if (relaxed(overQntNow))
-			retipOut(this, CV_OUTPUT, {outName, "QNT IN, quantized by the QNT under the playhead."});
+			lesson = "QNT IN, quantized by the QNT under the playhead.";
 		else if (alone)
-			retipOut(this, CV_OUTPUT, {outName, "The arpeggio's note."});
+			lesson = "The arpeggio's note.";
 		else
-			retipOut(this, CV_OUTPUT, {outName, "The step under the playhead."});
+			lesson = "The step under the playhead.";
+		retipOut(this, CV_OUTPUT, {outName, (lesson + playheadsWords(heads, relaxed(cutNow))).c_str()});
 	}
 
 	Mode mode() { return (Mode)clamp(wholeOf(params[MODE_PARAM].getValue()), 0, MODES - 1); }
@@ -1146,13 +1357,65 @@ wake every sample. Plain fields, the engine's. */
 	PHASE, the ramp itself (`rampsFine`). Everything else a Seq watches is a
 	jack, a param or a click, and the rig sees all three without being told. */
 	bool wantsTick() override {
-		return trig.until >= 0 || firedUntil >= 0 || nextDue >= 0 || lateAt >= 0 || rampsFine || blepTail > 0 || slewLeft > 0 ||
+		return trig.any() || fired.any() || nextDue >= 0 || lateAt >= 0 || rampsFine || blepTail > 0 || slewLeft > 0 ||
 		       inputs[PHASE_INPUT].isConnected() || rateTurnOn;
 	}
 	/** The reset in is a trigger, so it is watched every sample, and so are
 	the IN jack and the click the lower screen leaves behind; and a
 	cable in PHASE, the wake made when its volts move. */
 	bool everySample(const ProcessArgs& args) override {
+		if (!ecoOn(ECO_SLEEP)) {
+			restUntil = 0;     // the option turned off mid-sleep
+			phasedAt = false;  // and on again: nothing slept through yet
+			return heard(args);
+		}
+		// Asleep with a cable in PHASE, every frame slept through had it
+		// standing still, or its move had asked me: the last of them is
+		// where it last stood still, as a sample on each would have found.
+		const bool phased = inputs[PHASE_INPUT].isConnected();
+		if (phased && phasedAt && args.frame > heardAt + 1)
+			phaseStillAt = args.frame - 1;
+		heardAt = args.frame;
+		phasedAt = phased;
+		const bool wake = heard(args);
+		restUntil = wake ? 0 : sleepUntil(args.frame);
+		return wake;
+	}
+	int64_t heardAt = -1; // the frame `everySample` last ran on, and whether PHASE was cabled then
+	bool phasedAt = false;
+	/** Eco's sleep (`ECO_SLEEP`, notes/eco-ledger.md): the first frame after
+	`frame` on which `heard` has anything of its own to say, so the host
+	leaves me unasked until then (`restUntil`); nought, asked every sample.
+	What it watches of its own is the frames it keeps, a step or a late
+	wake due, a pulse or a trigger ending, and a held walk's next stair
+	(`stairHeld`), the soonest of them; a ramp played every sample, a BLEP
+	tail or a slew is no sleep. The RESET trigger, a click and PHASE's volts
+	are a jack and a poke, which ask me on their sample whatever I rest on;
+	where PHASE stood still is said on waking (`everySample`). Never with a
+	cable in CLOCK, whose counter keeps time of its own, PHASE going up to
+	four times the rate, a rate turned by a cable, or playheads to compose.
+	Said by a sample that asked no wake and again at the end of every
+	evaluation, which is what moves the frames it is made of; a coast says
+	nothing of it. */
+	int64_t sleepUntil(int64_t frame) {
+		if ((rampsFine && !controlWork) || !ecoOn(ECO_SLEEP) || owner || headsParsed > 1 || rateTurnOn ||
+		    inputs[CLOCK_INPUT].isConnected() || !clockIn.cleared() || (inputs[PHASE_INPUT].isConnected() && overWork && bandHere()) ||
+		    blepTail > 0 || slewLeft > 0)
+			return 0;
+		int64_t until = INT64_MAX;
+		for (int64_t due : {nextDue, lateAt})
+			if (due >= 0)
+				until = std::min(until, due);
+		until = std::min({until, trig.next(), fired.next()});
+		if (rampsFine)
+			until = std::min({until, freshAt + stairFrames(), turnDue});
+		return std::max(until, frame + 1);
+	}
+	bool heard(const ProcessArgs& args) {
+		if (leanTick(args.frame)) {
+			fineTick = !stairHeld(args.frame);
+			return fineTick;
+		}
 		bool wake = false;
 		fineTick = false;
 		// The trigger is watched whether or not a cable is in, as a driver's
@@ -1179,6 +1442,8 @@ wake every sample. Plain fields, the engine's. */
 				phaseHeard = v;
 				wake = true;
 			}
+			else
+				phaseStillAt = args.frame;
 			// Oversampled, the volts go up to four times the rate every
 			// sample, and until the filter has settled on volts standing
 			// still every sample is a whole wake, the place moving after the
@@ -1200,23 +1465,47 @@ wake every sample. Plain fields, the engine's. */
 		// reader that plays it.
 		if ((nextDue >= 0 && args.frame >= nextDue) || (lateAt >= 0 && args.frame >= lateAt))
 			wake = true;
-		else if (!wake && (rampsFine || blepTail > 0 || slewLeft > 0)) {
+		else if (!wake && (rampsFine || blepTail > 0 || slewLeft > 0) && !stairHeld(args.frame)) {
 			fineTick = true;
 			wake = true;
 		}
-		trig.tick(outputs[STEP_OUTPUT], args);
-		// The triggers over Trgs end here, every channel at once, and the
-		// end is a wake: a Poly bundling me reads my jack at a wake and
-		// nowhere else, so an end the rig never heard left its channel high
-		// until the next wake, a step later or whenever anything else moved,
-		// and a millisecond's trigger came out of it a gate of any length.
-		if (firedUntil >= 0 && args.frame >= firedUntil) {
-			firedUntil = -1;
+		if (trig.tick(args.frame))
+			pulseOut->setVoltage(trig.mask() ? TRIG_VOLTS : 0.f);
+		// The pulses over Trgs fall here, and a fall or a rise owed is a
+		// wake: a Poly bundling me reads my jack at a wake and nowhere else,
+		// so a fall the rig never heard left its channel high until the next
+		// wake, a step later or whenever anything else moved.
+		if (fired.tick(args.frame)) {
 			for (int c = 0; c < jackWidth; c++)
-				outputs[CV_OUTPUT].setVoltage(0.f, c);
+				cvJack->setVoltage((fired.mask() >> c) & 1 ? TRIG_VOLTS : 0.f, c);
 			wake = true;
 		}
+		composed();
 		return wake;
+	}
+
+	/** Eco's lean tick (the prediction's lean path, notes/eco-ledger.md):
+	while my voice plays, the sample on which nothing `everySample` watches
+	can move is answered without it, a wake for the ramp alone, as it would
+	answer. Every part of it is then a no-op: the RESET trigger low on a
+	jack under its volt, CLOCK and PHASE uncabled and their counter already
+	cleared, no click, no rate on a cable, no step or late wake due, no
+	pulse or trigger ending, no playhead to compose. Anything else, and the
+	whole of `everySample` runs. */
+	bool leanTick(int64_t frame) {
+		if (!leanNow || !voiceOn || frame >= voiceUntil || !(rampsFine || blepTail > 0 || slewLeft > 0) || rateTurnOn || owner ||
+		    headsParsed > 1)
+			return false;
+		if ((nextDue >= 0 && frame >= nextDue) || (lateAt >= 0 && frame >= lateAt) || frame >= trig.next() ||
+		    frame >= fired.next())
+			return false;
+		if (rst.s != dsp::SchmittTrigger::LOW || inputs[RESET_INPUT].getVoltage() >= TRIG_HIGH || inputs[CLOCK_INPUT].isConnected() ||
+		    !clockIn.cleared() || inputs[PHASE_INPUT].isConnected() || relaxed(resetClick) || relaxed(jumpClick) >= 0)
+			return false;
+#ifdef ATOMIC_DEV
+		leanTicked++;
+#endif
+		return true;
 	}
 
 	// The slots: the rightmost cartridge, claimed or not, the block being its
@@ -1253,7 +1542,7 @@ wake every sample. Plain fields, the engine's. */
 	bool routable = false;         // a member of it takes a route, an Atn or a Qnt (`routeAll`)
 	Sealed winOut;
 	// The member under the playhead as the last wake left it, `stoodWork`
-	// published, for the sim's probe alone (`stoodOut`): the nodes to my
+	// published, for a headless test's probe alone (`stoodOut`): the nodes to my
 	// right read `stoodWork` in the pass.
 	std::atomic<Cartridge*> stoodOn{nullptr};
 
@@ -1264,9 +1553,11 @@ wake every sample. Plain fields, the engine's. */
 	ROW_MANIFEST(M_SEQ)
 	/** A Poly's channels of me: my jack, every channel of it, a chord's notes
 	or a bar of gates across Trgs one after the other as a Poly's own are. */
-	/** A setting of the rig, the rate, the reset, the phase and the clock,
-	reads the first channel of a cable; the IN jack takes
-	every channel, a polyphonic one being the steps. */
+	/** The IN jack takes every channel, a polyphonic one being the steps.
+	A drive jack, the rate, the reset, the phase and the clock, is watched on
+	its first channel alone: its other channels are other playheads, each a
+	ghost watching its own channel mirrored into its own jack (`mirror`),
+	and the count of them is read where the jack table sweeps it. */
 	int channelsHeard(int input) const override { return input == IN_INPUT ? PORT_MAX_CHANNELS : 1; }
 	/** I wear what I walk, my block's `walked`, read off my block slot's
 	child; standing alone, an arpeggiator, I am my own product. */
@@ -1276,14 +1567,37 @@ wake every sample. Plain fields, the engine's. */
 		return id < 0 ? Member::face() : manifest::spec((manifest::Id)id).walked;
 	}
 	int channelsOut(float* v) override {
+		// Every playhead's voices, one after the other, as the jack has them.
+		if (headsParsed > 1) {
+			for (int c = 0; c < composedWidth; c++)
+				v[c] = outputs[CV_OUTPUT].voltages[c];
+			return composedWidth;
+		}
 		// The width I meant, which an uncabled jack does not keep.
 		const int n = outPolyWork ? clamp(jackWidth, 1, PORT_MAX_CHANNELS) : 1;
 		for (int c = 0; c < n; c++)
 			v[c] = outputs[CV_OUTPUT].getVoltage(c);
 		return n;
 	}
+	/** Past the sixteen OUT carries, every playhead's voices on, uncut, for
+	a gatherer (`Member::voicesOut`); where none was cut, nothing more. */
+	int voicesOut(float* v, int most) override {
+		if (headsParsed <= 1 || composedCut == 0)
+			return PORT_MAX_CHANNELS; // the sixteen `channelsOut` wrote are all
+		int w = 0;
+		auto put = [&](const Output& o) {
+			for (int c = 0; c < (int)o.channels; c++, w++)
+				if (w < most)
+					v[w] = o.voltages[c];
+		};
+		put(ownCv);
+		for (int k = 0; k < headsParsed - 1; k++)
+			put(ghosts[k]->outputs[CV_OUTPUT]);
+		return w;
+	}
 	void publishReads() override {
 		store(headCount, headPos, headColor, headDrive, headPhased);
+		stepKnownNow.store(clocksSteps, std::memory_order_relaxed);
 		shownDir.store((int)(dir == DIR_BOUNCE ? DIR_PENDULUM : dir), std::memory_order_relaxed);
 		shownPhase.store(phaseWork, std::memory_order_relaxed);
 		shownBase.store(baseShownWork, std::memory_order_relaxed);
@@ -1305,6 +1619,8 @@ wake every sample. Plain fields, the engine's. */
 		gatesNow.store(gatesWork, std::memory_order_relaxed);
 		heldNow.store(gatesWork && gateHeld, std::memory_order_relaxed);
 		outPoly.store(outPolyWork, std::memory_order_relaxed);
+		headsNow.store(headsParsed, std::memory_order_relaxed);
+		cutNow.store(headsParsed > 1 ? composedCut : 0, std::memory_order_relaxed);
 		hertzNow.store(hertzWas, std::memory_order_relaxed);
 		stoodOn.store(stoodWork, std::memory_order_relaxed);
 		onceShown.store(onceWork, std::memory_order_relaxed);
@@ -1323,7 +1639,11 @@ wake every sample. Plain fields, the engine's. */
 		routable = false;
 		for (Cartridge* c : chain)
 			routable = routable || (c->traits & (tree::T_ATN | tree::T_QNT));
-		rankColor(at(S_READER), at(S_CLOCK));
+		// A playhead of mine wears my colour, ranked as I am.
+		if (owner)
+			colorRank = owner->colorRank;
+		else
+			rankColor(at(S_READER), at(S_CLOCK));
 		color = colorRank % MAX_COLORS;
 		lane = -1;
 		const bool wide = across();
@@ -1349,8 +1669,282 @@ wake every sample. Plain fields, the engine's. */
 	it: the block's members would fall apart when Poly turned on, and two Trgs
 	of 8 and 7 steps would stay forced to 14 or 16 when it turned off. */
 	bool acrossParsed = false;
-	bool parseStale() override { return across() != acrossParsed; }
+	bool parseStale() override { return across() != acrossParsed || headsWanted() != headsParsed; }
+
+	/** A cable of N channels in a drive jack, CLOCK, RESET, PHASE or RATE, is
+	N playheads, exactly as N Seqs standing side by side, each with a mono
+	cable of its channel, would be. The first is me; each other is a ghost,
+	a whole Seq that is no module of Rack's, standing hidden after me in my
+	rig (`pushHeads`), its drive jacks hearing its channel and IN my whole
+	cable (`mirror`), its settings mine. Each keeps its own walk, slew, band
+	limit, ONCE, REC, JUMP and RESET, takes its own lane on the block and
+	wears my colour; no search but its own finds it (`Node::hidden`). My OUT
+	is every playhead's voices one after the other, cut at sixteen, and the
+	pulse jack a channel a playhead (`composeJacks`). */
+	Seq* owner = nullptr; // a ghost's Seq, null on every Seq of Rack's
+	int channel = 0;      // and the channel it plays, one on
+	static constexpr int GHOSTS = PORT_MAX_CHANNELS - 1;
+	std::unique_ptr<Seq> ghosts[GHOSTS];
+	// The pool made, on the UI thread at the first cable in a drive jack and
+	// kept for my life, so the engine never holds a ghost freed under it and
+	// a Seq never given one costs nothing.
+	std::atomic<bool> pooled{false};
+	int headsParsed = 1; // the playheads my rig was last bonded with
+	// My POS as `mirror` last saw it, and the step my own last write posted
+	// (`keepStep`), minus one once it has landed: a change of POS that is
+	// not my own write landing is a hand's, for every playhead.
+	float stepSeen = 0.f, stepPosted = -1.f;
+	bool arrived = false; // a ghost: whether its channel has ever been in force
+	// The jacks my own playhead writes: OUT and the pulse jack, or with ghosts
+	// in force private ones, which `composeJacks` sets out on OUT with theirs.
+	Output ownCv, ownPulse;
+	Output* cvJack = nullptr;
+	Output* pulseOut = nullptr;
+	int composedWidth = 1;
+	int composedCut = 0; // the voices past the sixteenth, left out
+	static constexpr int DRIVES = 4;
+	static constexpr int driveJacks[DRIVES] = {CLOCK_INPUT, RESET_INPUT, PHASE_INPUT, RATE_INPUT};
+	/** How many playheads my drive cables ask for: the most channels among
+	them, one with none cabled. */
+	int headsWanted() {
+		if (owner || !pooled.load(std::memory_order_acquire))
+			return 1;
+		int n = 1;
+		for (int j : driveJacks)
+			n = std::max(n, (int)inputs[j].getChannels());
+		return std::min(n, PORT_MAX_CHANNELS);
+	}
+	void onPortChange(const PortChangeEvent& e) override {
+		if (!owner && e.connecting && e.type == engine::Port::INPUT && e.portId != IN_INPUT && !pooled.load(std::memory_order_relaxed)) {
+			for (int k = 0; k < GHOSTS; k++) {
+				Seq* g = new Seq;
+				g->owner = this;
+				g->channel = k + 1;
+				g->hidden = true;
+				g->writes.clear(); // its writes go through mine (`via`)
+				g->writes.shrink_to_fit();
+				// Its jacks cabled, as Rack keeps a jack with a cable in, so a
+				// write's channels hold: mine take them on.
+				for (Output& o : g->outputs)
+					o.channels = 1;
+				ghosts[k].reset(g);
+			}
+			pooled.store(true, std::memory_order_release);
+			// My rig bonded again, making room for the playheads the pool
+			// can bring, so a count moving later allocates nothing.
+			oweParse();
+		}
+		Member::onPortChange(e);
+	}
+	/** The channel of REC my playhead records, as a Seq of my own with that
+	channel alone in its REC would: mine on a poly cable, a mono cable's one
+	channel for every playhead, so one sequence is recorded at several places,
+	and none (minus one) past a narrower cable's last, where writing nought
+	volts would wipe the step unseen. Across Trgs a cable's channels are the
+	rings, every playhead's. A ghost holds my whole cable (`mirror`). */
+	int recChannel(bool wide) const {
+		const int n = inputs[IN_INPUT].channels;
+		if (wide || channel == 0 || n <= 1)
+			return 0;
+		return channel < n ? channel : -1;
+	}
+	Member* via() override { return owner ? owner : this; }
+	void roomForHeads(size_t n) override {
+		if (headsMost() > 0)
+			for (auto& g : ghosts) {
+				g->roomFor(n);
+				g->chain.reserve(MAX_SEQ_STEPS);
+			}
+	}
+	int headsMost() override { return !owner && pooled.load(std::memory_order_acquire) ? GHOSTS : 0; }
+	bool headsStale() override { return headsWanted() != headsParsed; }
+	int pushHeads(std::vector<Member*>& to, bool bonding) override {
+		const int n = headsWanted();
+		if (bonding && n > 1)
+			stepSeen = params[STEP_PARAM].value;
+		if (bonding && n != headsParsed) {
+			// A playhead arriving for the first time stands where I was set
+			// to stand; one returning keeps the step it left on.
+			// Every playhead arriving or returning plays with my knobs as
+			// they stand, not as they stood when it left; what `mirror`
+			// has yet to see of them it hands every playhead in force.
+			for (int k = std::max(headsParsed, 1) - 1; k < n - 1; k++) {
+				Seq* g = ghosts[k].get();
+				for (int p = 0; p < PARAMS_LEN; p++)
+					if (p != STEP_PARAM)
+						g->params[p].value = params[p].value;
+				g->setRateFree(rateFreeSet());
+				// Its triggers as those of a Seq that stood on its cable all
+				// along: a mono cable's as mine, which heard the same volts, a
+				// channel that was not there low, nought volts, so an edge
+				// arriving with the channel is heard (a trigger never fed takes
+				// a high first reading as no edge). Before my first wake none
+				// has heard anything, as a Seq born with me.
+				if (woke) {
+					dsp::SchmittTrigger low;
+					low.process(0.f, TRIG_LOW, TRIG_HIGH);
+					const int clocks = inputs[CLOCK_INPUT].channels;
+					if (clocks > 0)
+						g->clockIn.trig = clocks == 1 ? clockIn.trig : low;
+					g->rst = inputs[RESET_INPUT].channels > 1 ? low : rst;
+				}
+				if (!g->arrived) {
+					g->arrived = true;
+					g->params[STEP_PARAM].value = params[STEP_PARAM].value;
+				}
+				else {
+					// Returning, its channel arrives on OUT afresh, on its value,
+					// as any channel a jack did not hold: neither band-limited
+					// nor slewed from what it sounded when it left, which a Seq
+					// that stood on its cable meanwhile left long ago.
+					g->blepN = 0;
+					g->slewN = 0;
+				}
+			}
+			// My own playhead's jacks moved, the values they stand at taken
+			// along so nothing clicks.
+			Output& cv = outputs[CV_OUTPUT];
+			Output& pulse = outputs[STEP_OUTPUT];
+			if (n > 1 && headsParsed <= 1) {
+				ownCv.channels = (uint8_t)std::max(1, (int)cv.channels);
+				std::copy(cv.voltages, cv.voltages + PORT_MAX_CHANNELS, ownCv.voltages);
+				ownPulse.voltages[0] = pulse.voltages[0];
+				cvJack = &ownCv;
+				pulseOut = &ownPulse;
+			}
+			else if (n <= 1 && headsParsed > 1) {
+				cv.setChannels(ownCv.channels);
+				std::copy(ownCv.voltages, ownCv.voltages + PORT_MAX_CHANNELS, cv.voltages);
+				pulse.setChannels(1);
+				pulse.voltages[0] = ownPulse.voltages[0];
+				cvJack = &cv;
+				pulseOut = &pulse;
+			}
+			headsParsed = n;
+		}
+		for (int k = 0; k < n - 1; k++)
+			to.push_back(ghosts[k].get());
+		return n - 1;
+	}
+	void mirror(bool slow) override {
+		// POS moved and not by my own write landing (`keepStep`): a hand's
+		// pick, or an undo, which every playhead takes, as the hand's clicks.
+		const float step = params[STEP_PARAM].value;
+		if (step != stepSeen) {
+			if (step == stepPosted)
+				stepPosted = -1.f;
+			else
+				for (int k = 0; k < headsParsed - 1; k++)
+					ghosts[k]->params[STEP_PARAM].value = step;
+			stepSeen = step;
+		}
+		const bool turned = knobsTurned();
+		const bool free = freeSeen;
+		const bool woken = relaxed(poke);
+		const bool reset = relaxed(resetClick);
+		const int jump = relaxed(jumpClick);
+		const bool hold = relaxed(holding);
+		const int held = relaxed(holdPos);
+		const Input& in = inputs[IN_INPUT];
+		for (int k = 0; k < headsParsed - 1; k++) {
+			Seq* g = ghosts[k].get();
+			const int c = g->channel;
+			// A mono cable for every playhead, a narrower one nought volts on
+			// the channels it has not.
+			for (int j : driveJacks) {
+				const Input& from = inputs[j];
+				Input& to = g->inputs[j];
+				const int n = from.channels;
+				to.channels = n > 0 ? 1 : 0;
+				to.voltages[0] = n == 1 ? from.voltages[0] : c < n ? from.voltages[c] : 0.f;
+			}
+			Input& gin = g->inputs[IN_INPUT];
+			gin.channels = in.channels;
+			std::copy(in.voltages, in.voltages + in.channels, gin.voltages);
+			// The hand's clicks on my screen, for every playhead, before I take them.
+			bool poked = false;
+			if (reset && !relaxed(g->resetClick)) {
+				g->resetClick.store(true, std::memory_order_relaxed);
+				poked = true;
+			}
+			if (jump >= 0 && relaxed(g->jumpClick) != jump) {
+				g->jumpClick.store(jump, std::memory_order_relaxed);
+				poked = true;
+			}
+			g->holding.store(hold, std::memory_order_relaxed);
+			g->holdPos.store(held, std::memory_order_relaxed);
+			if (turned) {
+				for (int p = 0; p < PARAMS_LEN; p++)
+					if (p != STEP_PARAM)
+						g->params[p].value = params[p].value;
+				g->setRateFree(free);
+			}
+			// A knob's widget waking me wakes every playhead, as it would wake
+			// each of so many Seqs; a turn alone wakes none, the sweep stirring
+			// us all on the same sample.
+			if (poked || (turned && woken))
+				g->wake();
+		}
+	}
+	/** My knobs as `mirror` last handed them to the playheads in force,
+	compared on every sample, so a knob turned reaches every playhead on the
+	sample it reaches mine (a ghost copying them on the control period ran
+	up to 31 samples on the old setting, a landing or a HALT in the gap
+	putting it where its twin never stood). Fifteen floats and a flag a
+	sample on a Seq with playheads in force, nothing on one without. */
+	float knobsSeen[PARAMS_LEN] = {};
+	bool freeSeen = false;
+	/** Whether a knob of mine (POS aside, `stepSeen`) or the free rate moved
+	since the last look, which takes it. */
+	bool knobsTurned() {
+		bool turned = false;
+		for (int p = 0; p < PARAMS_LEN; p++)
+			if (p != STEP_PARAM && params[p].value != knobsSeen[p]) {
+				knobsSeen[p] = params[p].value;
+				turned = true;
+			}
+		const bool free = rateFreeSet();
+		turned = turned || free != freeSeen;
+		freeSeen = free;
+		return turned;
+	}
+	/** My OUT, every playhead's voices in channel order, and the pulse jack,
+	one channel a playhead. */
+	void composeJacks() {
+		Output& cv = outputs[CV_OUTPUT];
+		int w = 0;
+		int cut = 0;
+		auto put = [&](const Output& o) {
+			for (int c = 0; c < (int)o.channels; c++) {
+				if (w < PORT_MAX_CHANNELS)
+					cv.voltages[w++] = o.voltages[c];
+				else
+					cut++;
+			}
+		};
+		put(ownCv);
+		for (int k = 0; k < headsParsed - 1; k++)
+			put(ghosts[k]->outputs[CV_OUTPUT]);
+		composedWidth = std::max(w, 1);
+		composedCut = cut;
+		cv.setChannels((uint8_t)composedWidth);
+		Output& pulse = outputs[STEP_OUTPUT];
+		pulse.setChannels((uint8_t)headsParsed);
+		pulse.voltages[0] = ownPulse.voltages[0];
+		for (int k = 0; k < headsParsed - 1; k++)
+			pulse.voltages[k + 1] = ghosts[k]->outputs[STEP_OUTPUT].voltages[0];
+	}
+	/** After a write of mine, my owner's jacks or mine set out anew. */
+	void composed() {
+		if (owner) {
+			owner->composeJacks();
+			owner->worked = true; // its jacks moved on this sample: its light looks
+		}
+		else if (headsParsed > 1)
+			composeJacks();
+	}
 	int readerColor() override { return color; }
+	bool arpeggiates() override { return polyArpWork; }
 	void onRestart() override {
 		synced = true;
 		wake();
@@ -2068,6 +2662,94 @@ wake every sample. Plain fields, the engine's. */
 	step less it at the same frame, measured, where a value that runs on
 	unseen is guessed from its last slope, which a signal bending within a
 	sample, audio far above a kilohertz, misses by more than its own swing. */
+	/** In Eco, whether this frame's one channel goes on the straight line the
+	frames before it have run on long enough (`EcoLine::settled`) to be
+	played by the shortcut: oversampled now as then, the frame after the
+	last, the walk on the same step and no edge owed or ringing, the jack
+	moving. A frame on which anything happens is played in full. */
+	bool ecoOnLine(float v, int n, const ThisWake& w, int64_t frame, const Cartridge* curve, bool flip) const {
+		return ecoLine.settled() && n == 1 && blepN == 1 && overWork && blepOver && frame == blepFrame + 1 &&
+		       w.began == blepBegan && w.starts == blepStarts && !w.subOk &&
+		       (w.turning ? w.tPlace : w.place) == blepPlace && over4[0].edges.left == 0 && v != blepWas[0] &&
+		       ecoLine.continuesTo(v) && ecoCurveHeld(w, curve, flip);
+	}
+	/** In Eco, whether the curve under the walk, read where the last frame
+	stood, still sounds what that frame sounded (within
+	`EcoLine::TOLERANCE`). A frame's four points are that curve read between
+	the last frame's place and this one's, so the frame ends on a line say
+	nothing of them if the curve itself moved under the walk (a CRV's glide
+	under a slow walk: the ends on a line, the points between a step off
+	it, every frame). Held at the frame's start as at its end, the points
+	between leave the line only by the curve's own bend within one frame,
+	which the line already holds the frames' ends to, and the window the
+	shortcut stands in for holds nothing farther from the line than its
+	ends; a frame that fails it plays in full and begins the line again.
+	No curve, and the points between are the straight line from the last
+	frame's value to this one's. */
+	bool ecoCurveHeld(const ThisWake& w, const Cartridge* curve, bool flip) const {
+		if (!curve)
+			return true;
+		const double was = w.turning && w.starts == blepStarts ? blepTAlong : blepAlong;
+		const float a = (float)std::min(std::max(was, 0.0), 1.0);
+		float o;
+		return !curve->voltsAlong(flip ? 1.f - a : a, o) || std::fabs(o - blepWas[0]) <= EcoLine::TOLERANCE;
+	}
+	/** That frame, played by the shortcut: the jack the line's filtered
+	value, and everything the next frame reads of this one written as a
+	frame played in full writes it. */
+	void ecoLineFrame(float& v, const ThisWake& w, int64_t frame, const Cartridge* curve, bool flip) {
+		const float naive = v;
+		ecoLine.extendTo(naive);
+		ecoLine.skipping = true;
+		v = Decimate4::filteredLine(naive, ecoLine.slope);
+		ecoFrameKept(naive, v, w, frame, curve, flip, Decimate4::TAPS / 4);
+	}
+	/** In Eco, the voice's frame `k` after an edge (`ecoRing`), its naive
+	value `v` on the line the edge left: its four points, straight between
+	the last frame's and this one's, and the edges' correction fed to the
+	window as a frame played in full feeds them, and the jack read from the
+	ring table rather than summed (`EcoRing::value`). */
+	void ecoRingFrame(float& v, const ThisWake& w, int64_t frame, const Cartridge* curve, bool flip, int k) {
+		const float naive = v;
+		Over4& o = over4[0];
+		float x[4];
+		for (int j = 0; j < 4; j++) {
+			const double t = (j + 1) / 4.0;
+			x[j] = (j == 3 ? naive : blepWas[0] + (float)t * (naive - blepWas[0])) + o.edges.process();
+		}
+		o.down.push(x);
+		ecoLine.extendTo(naive);
+		v = ecoRing.value(k, naive);
+#ifdef ATOMIC_DEV
+		ringPlayed++;
+		// The table against the sum it stands for, on the window it was fed.
+		if (tree::checkQuiet && std::fabs(v - o.down.sum()) > EcoRing::TOLERANCE && tree::quietBroken++ < 5)
+			fprintf(stderr, "checkQuiet: Eco's ring of %s off the sum by %g V at %lld\n", nodeName().c_str(),
+			        (double)std::fabs(v - o.down.sum()), (long long)frame);
+#endif
+		ecoFrameKept(naive, v, w, frame, curve, flip, std::max(o.down.settling(), (o.edges.left + 3) / 4));
+	}
+	/** Whether the voice's frame after an edge, landing on `v`, is one the
+	ring table plays: the frame after the last, carrying on the line the
+	edge began, as a frame played in full would. */
+	bool ecoRingTakes(float v, int64_t frame) const { return frame == blepFrame + 1 && ecoLine.carriesOn(v); }
+	/** Everything the next frame reads of one Eco played short, as a frame
+	played in full writes it: its naive value and its jack, the walk where
+	it stood, the curve and the frames still owed a correction. */
+	void ecoFrameKept(float naive, float out, const ThisWake& w, int64_t frame, const Cartridge* curve, bool flip, int tail) {
+		blepSlope[0] = naive - blepWas[0];
+		blepWas[0] = naive;
+		blepOut[0] = out - naive;
+		blepFrame = frame;
+		blepAlong = w.wAlong;
+		blepOwnAlong = w.wOwnAlong;
+		blepTAlong = w.turning ? w.tAlong : w.wAlong;
+		blepTail = tail;
+		blepSubOk = false;
+		blepCurve = curve;
+		blepFlip = flip;
+	}
+	__attribute__((always_inline))
 	void bandLimit(float* v, int n, const ThisWake& w, int64_t frame, const Cartridge* curve = nullptr,
 	               bool flip = false, const float* left = nullptr, int leftN = 0) {
 		const bool over = overWork;
@@ -2075,7 +2757,7 @@ wake every sample. Plain fields, the engine's. */
 			if (blepN > 0)
 				for (int c = 0; c < blepN; c++) {
 					bleps[c].clear();
-					bleps4[c].clear();
+					over4[c].edges.clear();
 				}
 			blepN = 0;
 			blepTail = 0;
@@ -2089,6 +2771,16 @@ wake every sample. Plain fields, the engine's. */
 				v[c] += blepOut[c];
 			return;
 		}
+		// Eco's straight line, and the window filled with it when a frame
+		// leaves it, Eco or not.
+		if (ecoOn(ECO_LINE) && ecoOnLine(v[0], n, w, frame, curve, flip)) {
+			ecoLineFrame(v[0], w, frame, curve, flip);
+			return;
+		}
+		// Whether the window holds the line alone, for Eco's ring table.
+		const bool lined = ecoLine.alone();
+		const float lineSlope = ecoLine.windowSlope();
+		ecoLine.leave(over4[0].down, blepWas[0]);
 		// A wake after frames I slept through with the jack settled (`blepTail`
 		// nought: no correction left and the decimator holding the last value
 		// as itself, which is why I could sleep) follows those frames as a
@@ -2110,9 +2802,9 @@ wake every sample. Plain fields, the engine's. */
 		if (!follows)
 			for (int c = 0; c < PORT_MAX_CHANNELS; c++) {
 				bleps[c].clear();
-				bleps4[c].clear();
+				over4[c].edges.clear();
 				if (c < n) {
-					down[c].fill(v[c]);
+					over4[c].down.fill(v[c]);
 					blepWas[c] = v[c];
 					blepSlope[c] = 0.f;
 				}
@@ -2265,6 +2957,25 @@ wake every sample. Plain fields, the engine's. */
 				subP[j] = -(float)std::min(std::max(since, 0.0), 1.0);
 			}
 		}
+		// A frame played in full carries Eco's line on where nothing happened
+		// on it and the curve stood still under it, and begins it again
+		// otherwise.
+		if (ecoOn(ECO_LINE) && n == 1 && over && follows && !resumes && !edge && !several && !subs && ecoLine.carriesOn(v[0]) &&
+		    ecoCurveHeld(w, curve, flip))
+			ecoLine.extendTo(v[0]);
+		else
+			ecoLine.restartAt(v[0]);
+		// Eco's ring table takes the frames after an edge where the table
+		// is the sum's answer: one whole crossed forward, the window holding
+		// the line alone and nothing ringing before it, one straight curve
+		// read the same way either side, so the line after is the line
+		// before shifted by the edge (`EcoRing`).
+		Cartridge::StraightLine straightNow;
+		const bool ringEdge = edge && n == 1 && over && blepWork && d == 1 && !cutTurned && !acrossOk && !subs && lined &&
+		                      over4[0].edges.left == 0 && now && was == now && wasFlip == flip && ecoOn(ECO_RING) &&
+		                      now->straightAlong(straightNow);
+		if (edge)
+			ecoRing.from = -1;
 		int tail = 0;
 		for (int c = 0; c < n; c++) {
 			const float naive = v[c];
@@ -2298,8 +3009,8 @@ wake every sample. Plain fields, the engine's. */
 				for (int j = 0; j < 4; j++) {
 					if (subs) {
 						if (subH[j] != 0.f)
-							bleps4[c].insert(subP[j], subH[j]);
-						x[j] = subV[j] + (blepWork ? bleps4[c].process() : 0.f);
+							over4[c].edges.insert(subP[j], subH[j]);
+						x[j] = subV[j] + (blepWork ? over4[c].edges.process() : 0.f);
 						continue;
 					}
 					const double t = (j + 1) / 4.0;
@@ -2313,11 +3024,17 @@ wake every sample. Plain fields, the engine's. */
 					else if (!newAt(t, o) && !edge)
 						o = blepWas[c] + (float)t * (naive - blepWas[c]); // a point moving: straight between
 					if (edge && blepWork && h != 0.f && t >= tc && (j == 0 || (j) / 4.0 < tc))
-						bleps4[c].insert(-(float)((t - tc) * 4.0), h);
-					x[j] = o + (blepWork ? bleps4[c].process() : 0.f);
+						over4[c].edges.insert(-(float)((t - tc) * 4.0), h);
+					x[j] = o + (blepWork ? over4[c].edges.process() : 0.f);
 				}
-				out = down[c].process(x);
-				tail = std::max(tail, std::max(down[c].settling(), (bleps4[c].left + 3) / 4));
+				out = over4[c].down.process(x);
+				if (ringEdge && h != 0.f) {
+					ecoRing.from = frame;
+					ecoRing.fell(tc);
+					ecoRing.h = h;
+					ecoRing.slope = lineSlope;
+				}
+				tail = std::max(tail, std::max(over4[c].down.settling(), (over4[c].edges.left + 3) / 4));
 			}
 			else {
 				if (edge && blepWork && h != 0.f)
@@ -2430,7 +3147,7 @@ wake every sample. Plain fields, the engine's. */
 	nothing to snap; a channel the jack did not hold arrives on its value.
 	Standing alone the step is ARP's channel sounding, and a new one glides
 	as a new member's step does. */
-	void slew(float* v, int n, int step, int64_t frame, float sampleRate) {
+	__attribute__((always_inline)) void slew(float* v, int n, int step, int64_t frame, float sampleRate) {
 		const bool on = slewOnWork && slewModeWork != SLEW_NONE;
 		const int64_t gone = slewFrame < 0 ? 0 : std::max<int64_t>(frame - slewFrame, 0);
 		slewFrame = frame;
@@ -2497,27 +3214,45 @@ wake every sample. Plain fields, the engine's. */
 		slewStep = -1;
 		fadeFrom = nullptr;
 	}
-	/** How long a trigger fired on this sample stands, on every jack I fire
-	one, mine, my gates' and a Trg's rings': a millisecond, or half a step
-	where steps come faster than two (`triggerFrames`), a step's length being
-	the shorter of the one the walk expects, its period over its journey's
-	length, and
-	the samples since the last step fired. A landing re-aimed inside its
-	window (`reaimed`) is that step's, so its gap is from the step before:
-	measured from the step it re-aims, a reset arriving a sample after the
-	pulse cut the trigger to one sample, which no light caught (a Trg's rings cabled
-	into two Seqs' RESET). Worked out once a sample. */
-	int64_t fireFrames(const ProcessArgs& args, bool reaimed) {
+	/** A pulse fired on this sample, on every jack I fire one, mine, my
+	gates', a step's TRG and a Trg's rings, each ending it by its own pie
+	(`Fire`, `gateFrames`). Its trigger is a millisecond, or half the gap to
+	the next where steps come faster than two (`triggerFrames`), the gap the
+	shorter of the one the walk expects, its period over its journey's
+	length, and the samples since the last step fired: what every pulse was
+	before the pie, and stays at its least. Its step is the step it begins:
+	the frames to the walk's next crossing (`Writer::nextEvent`), which a
+	free rate, a division and a hertz period all keep; under PHASE, or where
+	the walk crosses nothing by itself, the steps measured, the shorter of
+	this one and the last, so a walk speeding up still falls before its next
+	step. A landing re-aimed inside its window (`reaimed`) is that step's, so
+	it is measured from the step before: measured from the step it re-aims, a
+	reset arriving a sample after the pulse would cut it to one sample.
+	Picked by hand, with no step known (`clocksSteps`), it has none, and
+	every pulse is the trigger. Worked out once a sample. */
+	Fire fireFrames(const ProcessArgs& args, bool reaimed) {
 		if (fireLenAt != args.frame || fireLenReaimed != reaimed) {
 			fireLenAt = args.frame;
 			fireLenReaimed = reaimed;
+			const int64_t from = reaimed ? prevFireAt : lastFireAt;
+			const int64_t before = reaimed ? fireBefore : prevFireAt;
 			int64_t gap = INT64_MAX;
 			if (wr.period > 0.0 && wr.num > 0)
 				gap = (int64_t)std::floor(wr.period * wr.den / wr.length());
-			const int64_t from = reaimed ? prevFireAt : lastFireAt;
 			if (from >= 0 && args.frame > from)
 				gap = std::min(gap, args.frame - from);
-			fireLen = triggerFrames(pulseFrames(args.sampleRate), gap);
+			int64_t step = INT64_MAX;
+			const int64_t next = drive == DRIVE_TIME && !inputs[PHASE_INPUT].isConnected() ? wr.nextEvent(args.frame) : -1;
+			if (clocksSteps && next > args.frame)
+				step = next - args.frame;
+			else if (clocksSteps && from >= 0 && args.frame > from) {
+				step = args.frame - from;
+				if (before >= 0 && from > before)
+					step = std::min(step, from - before);
+			}
+			fireLen.frame = args.frame;
+			fireLen.trig = triggerFrames(pulseFrames(args.sampleRate), gap);
+			fireLen.step = step;
 		}
 		return fireLen;
 	}
@@ -2528,7 +3263,7 @@ wake every sample. Plain fields, the engine's. */
 		if (snd.type == Sound::TRIG)
 			writeGates(landed, w, args);
 		else if (snd.type == Sound::CHORD) {
-			jackWidth = writeChord(outputs[CV_OUTPUT], snd.chord());
+			jackWidth = writeChord(*cvJack, snd.chord());
 			slewStops();
 			bandLimit(nullptr, 0, w, args.frame);
 			outPolyWork = true;
@@ -2546,9 +3281,7 @@ wake every sample. Plain fields, the engine's. */
 			m &= ~gatesFired;
 		if (m == 0)
 			return;
-		const bool high = args.frame < firedUntil;
-		firedMask = w.reaimed && high ? firedMask | m : m;
-		firedUntil = args.frame + fireFrames(args, w.reaimed);
+		fired.fire((uint32_t)m, fireFrames(args, w.reaimed), gatePulse);
 		gatesFired = gatesBegan == w.began ? gatesFired | m : m;
 		gatesBegan = w.began;
 	}
@@ -2560,20 +3293,20 @@ wake every sample. Plain fields, the engine's. */
 	void writeGates(bool landed, const ThisWake& w, const ProcessArgs& args) {
 		int on = 0;
 		if (gateHeld) {
-			firedUntil = -1;
+			fired.clear();
 			if (heldBack)
 				return; // the jack as it stood, the cable's pattern heard next sample
 			on = gateMask;
 		}
 		else {
 			fireGates(landed, w, args);
-			on = args.frame < firedUntil ? firedMask : 0;
+			on = (int)fired.mask();
 		}
 		const int channels = gateWide ? std::max(gateRings, 1) : 1;
-		outputs[CV_OUTPUT].setChannels(channels);
+		cvJack->setChannels(channels);
 		jackWidth = channels;
 		for (int c = 0; c < channels; c++)
-			outputs[CV_OUTPUT].setVoltage((on >> c) & 1 ? TRIG_VOLTS : 0.f, c);
+			cvJack->setVoltage((on >> c) & 1 ? TRIG_VOLTS : 0.f, c);
 		slewStops();
 		bandLimit(nullptr, 0, w, args.frame);
 		outPolyWork = gateWide;
@@ -2603,7 +3336,7 @@ wake every sample. Plain fields, the engine's. */
 	nothing more. HALT too: a HALTed Seq under a turn is a waveshaper, the
 	turn walking the curves, and a step stood on with no turn moves nowhere
 	along it, so `bandLimit` reads no curve there anyway. */
-	void limitVolts(float* v, int n, const ThisWake& w, const ProcessArgs& args) {
+	__attribute__((always_inline)) void limitVolts(float* v, int n, const ThisWake& w, const ProcessArgs& args) {
 		const bool alongs = n == 1 && !routeWork && !w.silent && !w.holding;
 		const bool back = alongBack(w.turning ? w.tPlace : w.place, count, dir);
 		// A fade has no edge to band-limit: its mix arrives on the next
@@ -2625,13 +3358,28 @@ wake every sample. Plain fields, the engine's. */
 		int n = jackVolts(snd, v);
 		if (fadeTo)
 			n = fadeInto(v, n);
-		outputs[CV_OUTPUT].setChannels(n);
+		cvJack->setChannels(n);
 		jackWidth = n;
+		// Kept for a coast, which only a Seq nobody reads can take, or a
+		// read one while its rig predicts (`coastReady`).
+		if (!isRead() || ecoOn(ECO_PREDICT)) {
+			naiveN = n;
+			for (int c = 0; c < n; c++)
+				naive[c] = v[c];
+		}
+		playVolts(v, n, w, args);
+		outPolyWork = jackWidth > 1;
+	}
+	/** The `n` volts of `v` onto the jack, band-limited and slewed: what a
+	sample owes the jack once it knows what it sounds, an evaluation's and
+	a coast's alike. Inline in both, it and the three it calls and the two
+	pieces of `fineAgain` a coast shares: with a second caller the compiler
+	leaves each a call of its own, which every evaluation then pays. */
+	__attribute__((always_inline)) void playVolts(float* v, int n, const ThisWake& w, const ProcessArgs& args) {
 		limitVolts(v, n, w, args);
 		slew(v, n, w.sounding, args.frame, args.sampleRate);
 		for (int c = 0; c < n; c++)
-			outputs[CV_OUTPUT].setVoltage(v[c], c);
-		outPolyWork = jackWidth > 1;
+			cvJack->setVoltage(v[c], c);
 	}
 
 	/** The census: whose count I take, what there is to walk and how many
@@ -2697,8 +3445,13 @@ wake every sample. Plain fields, the engine's. */
 		const bool rateTurning = rateTurnOn || rtPlaces != 0.0;
 		frameWork = args.frame;
 		const uint32_t kind = walked();
+		// Eco's control rate: a slow walk on its own time is held between
+		// its stairs, and nothing of it band-limited (`controlWork`).
+		controlWork = ecoOn(ECO_CONTROL) && !clockTurning && !rateTurning &&
+		              (phased ? phaseStairs(args.frame) && !fastWalk(args.sampleRate) : slowWalk(args.sampleRate));
+		blepWork = blepWork && !controlWork;
 		// Oversampling where it means something (`overMeans`).
-		overWork = params[choice.over].getValue() > 0.5f && overMeans(kind);
+		overWork = params[choice.over].getValue() > 0.5f && overMeans(kind) && !controlWork;
 		// And Fade over Atns, whose mix moves with the ramp every sample.
 		const bool fade = overRouters() && fadeOn();
 		fineWork = ((kind & tree::T_CRV) || phased || clockTurning || rateTurning || fade || blepWork || overWork) && !halt;
@@ -2713,6 +3466,16 @@ wake every sample. Plain fields, the engine's. */
 				c->countTaken(this, took != 0);
 		}
 		drive = cnt ? DRIVE_TIME : DRIVE_SCREEN;
+		// A step is known while time drives me or a cable in PHASE turns me;
+		// picked on the screen by hand, none is (`Member::clocksSteps`). My
+		// members ask it of me at their publish, so where it moves they are
+		// told to make one.
+		const bool knows = drive == DRIVE_TIME || inputs[PHASE_INPUT].isConnected();
+		if (knows != clocksSteps) {
+			clocksSteps = knows;
+			for (Cartridge* c : chain)
+				c->written();
+		}
 		const bool alone = chain.empty();
 		const bool gates = !alone && (chain[0]->traits & tree::T_TRG);
 		const bool wide = gates && across();
@@ -2929,6 +3692,7 @@ wake every sample. Plain fields, the engine's. */
 		int64_t cycle = 1;
 		bool walked = false;    // pulses are coming: a whole place is a step arrived at
 		bool startsNow = false; // a walk's start lands on its step at once
+		bool lapses = false;    // and this one did, so the place moves on the next sample by itself
 		int64_t walkedTo = 0;   // where the writer alone has the walk
 		int64_t baseStep = 0;   // the walk's own place, before the turn
 		double baseAlong = 0.0;
@@ -2957,14 +3721,24 @@ wake every sample. Plain fields, the engine's. */
 		// volts is a sample late, the place's start reached on the next.
 		// A walk's start, its birth, a reset, a Sync, a step let go, lands on
 		// its step at once, ten volts or nought: held back a sample it struck
-		// the last step and then its own, a trigger two samples long.
-		bool closesBy(const Turn& t, double along) const {
-			return !startsNow && cycle > 0 && along == 0.0 && t.frac == 0.0 && t.whole > 0 && t.whole % cycle == 0;
+		// the last step and then its own, a trigger two samples long. The
+		// exemption is the start's sample alone: on the next the rule holds
+		// again, so where the walk has not moved on by then (a cable with no
+		// period yet, HALT) the playhead stands at the end of the turn, as
+		// any later wake would put it, a reparse's among them (`lapses`).
+		bool closedTop(const Turn& t, double along) const {
+			return cycle > 0 && along == 0.0 && t.frac == 0.0 && t.whole > 0 && t.whole % cycle == 0;
 		}
+		bool closesBy(const Turn& t, double along) const { return !startsNow && closedTop(t, along); }
 		int64_t turnedBy(const Turn& t, int64_t step, double along) const {
 			return step + t.whole + (reachesOne(along, t.frac) ? 1 : 0) - (closesBy(t, along) ? 1 : 0);
 		}
 		int64_t turned(int64_t step, double along) const { return turnedBy(tb, step, along); }
+		/** The playhead stands on the place `step` and `along` turned. */
+		void standOn(int64_t step, double along) {
+			tick = turned(step, along);
+			lapses = startsNow && closedTop(tb, along);
+		}
 		// How far through the place `tick` that place stands, turned.
 		double through(int64_t tick, int64_t step, double along) const { return throughOf(tick, step, along, tb); }
 	};
@@ -3076,7 +3850,7 @@ wake every sample. Plain fields, the engine's. */
 		rtAtEnd = atEnd;
 		p.carriedTo = p.fromStep;
 		p.carriedAlong = p.fromAlong;
-		p.tick = p.turned(p.fromStep, p.fromAlong);
+		p.standOn(p.fromStep, p.fromAlong);
 		p.held = w.holding && drive == DRIVE_TIME && !w.halt;
 		if (p.held) {
 			// The step held under the mouse is the walk's own, and the
@@ -3087,7 +3861,7 @@ wake every sample. Plain fields, the engine's. */
 			p.baseAlong = 0.0;
 			p.fromStep = p.baseStep;
 			p.fromAlong = 0.0;
-			p.tick = p.turned(p.baseStep, 0.0);
+			p.standOn(p.baseStep, 0.0);
 		}
 		if (drive == DRIVE_TIME && w.halt) {
 			// The held step, the writer's, is nought volts at the PHASE jack
@@ -3100,7 +3874,7 @@ wake every sample. Plain fields, the engine's. */
 			p.baseAlong = 0.0;
 			p.fromStep = p.baseStep;
 			p.fromAlong = 0.0;
-			p.tick = p.turned(p.baseStep, 0.0);
+			p.standOn(p.baseStep, 0.0);
 		}
 	}
 
@@ -3426,6 +4200,7 @@ wake every sample. Plain fields, the engine's. */
 		lastFromStep = p.fromStep;
 		lastFromAlong = p.fromAlong;
 		lastBy = p.by;
+		startLapses = p.lapses;
 		// Born, only a step the writer began sounds: a running count's
 		// landing on step one, with no window to hold it.
 		const bool fires = heard && (woke || p.beganMoved);
@@ -3527,8 +4302,30 @@ wake every sample. Plain fields, the engine's. */
 		p[4] = inputs[IN_INPUT].isConnected() ? (float)inputs[IN_INPUT].getChannels() : 0.f;
 		p[5] = params[FADE_PARAM].getValue();
 	}
+	// A free rate's turn left standing, its jack quiet and the screen's
+	// rate taken (`rateTurn`): the walk is the writer's ramp carried by a
+	// fixed turn, so a wake for the ramp alone can carry it too, while the
+	// carry crosses no place (`rampAlone`). Only while my rig predicts
+	// (`Host::predict`): otherwise the whole wake every sample, as ever.
+	bool fineTurned = false;
+	Turn fineTurn;
+	int64_t fineFromStep = 0;
+	bool standingTurn(const ThisWake& w) const {
+		return predictNow && w.turning && !w.phased && !rateTurnOn && !rtAtEnd && rtPlaces != 0.0 && wr.lag == 0.0 &&
+		       lastBy == 0.0 && !w.once;
+	}
+	/** The writer's place and along carried by the standing turn, as
+	`walkFrom` carries them. */
+	__attribute__((always_inline)) int64_t carriedStep(int64_t step, double along) const {
+		return step + fineTurn.whole + (reachesOne(along, fineTurn.frac) ? 1 : 0);
+	}
 	void keepForFine(const ThisWake& w) {
-		fineReady = woke && drive == DRIVE_TIME && !w.turning && !w.halt && !w.holding;
+		fineTurned = standingTurn(w);
+		fineReady = woke && drive == DRIVE_TIME && (!w.turning || fineTurned) && !w.halt && !w.holding;
+		if (fineTurned) {
+			fineTurn = Turn::of(rtPlaces);
+			fineFromStep = lastFromStep;
+		}
 		// The free rate's turn is read before this wake's pulse lands
 		// (`rtBehind`), so a landing that leaves the writer behind the
 		// screen's rate turns the walk from the next sample: a turn, so no
@@ -3545,26 +4342,111 @@ wake every sample. Plain fields, the engine's. */
 		wakeParams(fineParams);
 	}
 	bool fineAgain(const ProcessArgs& args) {
-		if (!fineWake || !fineReady || relaxed(holding) || lateAt >= 0)
+		// Eco's control rate: inside its stair a held walk is fine on a wake
+		// that ran it for another node's sake too, nothing of mine marked,
+		// and its along stays where the last stair read it (`controlWork`).
+		const bool stair = stairNow(args.frame);
+		if (!(fineWake || (stair && unmarked)) || !fineReady || relaxed(holding) || lateAt >= 0)
 			return false;
+		Writer::Seen seen;
+		if (!fineStands(args, seen))
+			return false;
+		// The whole wake's, worked on in place: what a fine wake changes in
+		// it, it writes every time.
+		if (stair)
+			nothingHeard(fineWas);
+		else {
+			alongNow(fineWas, stairAhead(args.frame, seen));
+			readFresh(args.frame, false);
+		}
+		return true;
+	}
+	/** Whether nothing of mine but the ramp has moved since `fineWas`: my
+	settings as it kept them, and the writer where it left it but for its
+	ramp (`rampAlone`), what it shows now in `seen`. */
+	bool fineStands(const ProcessArgs& args, Writer::Seen& seen) {
 		float p[6];
 		wakeParams(p);
 		for (int i = 0; i < 6; i++)
 			if (p[i] != fineParams[i])
 				return false;
-		const Writer::Seen seen = wr.at(args.frame);
-		if (seen.step != fineWas.place || seen.armed != fineWas.armed || seen.began != fineWas.began ||
-		    seen.starts != fineWas.starts || seen.aims != fineWas.aims)
+		return rampAlone(args, seen);
+	}
+	/** Eco's resting SEQs (`ECO_REST`, notes/eco-ledger.md), beside Control
+	rate: a whole wake asked for another node's sake, nothing of mine marked,
+	inside a held stair, nothing of mine moved (`fineStands`), no landing
+	late, no voice playing. Then the wake that would run me is a stair's
+	fine wake, which lands, hears and fires nothing, sounds the along the
+	stair holds and plays it on a jack already standing at it: the one thing
+	it does that the rig would miss is write again what the first pass
+	cleared, the lanes and colours on my members, which is all a rest does,
+	by the same `soundStep`. My jack, my sleep, my screens and what I hand
+	rightward stand as they are; none of my readers is woken. Under the
+	quiet check the wake runs my whole evaluation instead, and a byte of me
+	it moved is a rest that would have left me somewhere else. */
+	bool rests(const ProcessArgs& args) override {
+		Writer::Seen seen;
+		if (!ecoOn(ECO_REST) || !stairNow(args.frame) || !fineReady || relaxed(holding) || lateAt >= 0 || voiceOn ||
+		    !fineStands(args, seen))
 			return false;
-		// The whole wake's, worked on in place: what a fine wake changes in
-		// it, it writes every time.
-		ThisWake& w = fineWas;
+		// A member I sound that this wake runs, before me or after, may carry
+		// a signal live through it (an ATN's IN), which marks nothing of mine
+		// and which only my sounding plays.
+		for (Cartridge* c : chain)
+			if (c->dirty || c->ranNow)
+				return false;
+#ifdef ATOMIC_DEV
+		if (tree::checkQuiet) {
+			// A rest's own: what is left of the last landing in `fineWas`
+			// cleared, as the stair's fine wake clears it.
+			nothingHeard(fineWas);
+			unmarked = true;
+			fineWake = false;
+			const size_t size = footprint();
+			const unsigned char* at = reinterpret_cast<const unsigned char*>(this);
+			std::vector<unsigned char> before(at, at + size);
+			const int64_t slewWas = slewFrame;
+			evaluate(args);
+			// The one field a rest leaves apart: the frame the glide last
+			// counted from (`slew`), read only mid-glide, where no stair holds
+			// (`stairNow`), and a glide begun afresh counts from its own.
+			slewFrame = slewWas;
+			if (std::memcmp(before.data(), at, size) != 0 && tree::quietBroken++ < 5)
+				fprintf(stderr, "checkQuiet: a rest of %s would have left it apart from its evaluation at %lld\n", nodeName().c_str(),
+				        (long long)args.frame);
+			return true;
+		}
+#endif
+		phaseHeardStill(args);
+		nothingHeard(fineWas);
+		soundStep(fineWas, args);
+		return true;
+	}
+	/** Whether the writer stands where `fineWas` left it but for its ramp,
+	and what it shows now. */
+	__attribute__((always_inline)) bool rampAlone(const ProcessArgs& args, Writer::Seen& seen) { return rampAloneAt(args.frame, seen); }
+	__attribute__((always_inline)) bool rampAloneAt(int64_t frame, Writer::Seen& seen) {
+		seen = wr.at(frame);
+		return seen.step == fineWas.place && seen.armed == fineWas.armed && seen.began == fineWas.began &&
+		       seen.starts == fineWas.starts && seen.aims == fineWas.aims &&
+		       (!fineTurned || carriedStep(seen.step, seen.along) == fineFromStep);
+	}
+	/** The walk's along read afresh into `w`, a wake of `fineWas`'s, with
+	nothing landed, heard or fired on this sample. */
+	__attribute__((always_inline)) void alongNow(ThisWake& w, const Writer::Seen& seen) {
 		w.wAlong = w.wOwnAlong = seen.along;
 		w.liveAlong = seen.liveAlong;
-		// As `place` turns it, the turn nought: the place is the walk's own.
+		// As `place` turns it, the turn nought: the place is the walk's own,
+		// or the writer's carried by a standing turn (`fineTurned`).
 		const Turn none = Turn::of(0.0);
-		const int64_t tick = w.place;
-		float along = clamp((float)throughOf(tick, w.place, w.wAlong, none), 0.f, 1.f);
+		int64_t from = w.place;
+		double fromAlong = w.wAlong;
+		if (fineTurned) {
+			from = fineFromStep;
+			fromAlong = throughOf(from, w.place, w.wAlong, fineTurn);
+		}
+		const int64_t tick = from;
+		float along = clamp((float)throughOf(tick, from, fromAlong, none), 0.f, 1.f);
 		if (alongBack(tick, count, dir))
 			along = 1.f - along;
 		if (w.silent) {
@@ -3574,20 +4456,247 @@ wake every sample. Plain fields, the engine's. */
 		}
 		w.along = along;
 		// And the place the jack sounds, the walk's own, for a fade.
-		w.tAlong = w.silent ? w.liveAlong : w.wAlong;
+		w.tAlong = w.silent ? w.liveAlong : fromAlong;
+		nothingHeard(w);
+		lastFromAlong = fromAlong;
+	}
+	/** Nothing landed, heard or fired on this sample, in `w`. */
+	static void nothingHeard(ThisWake& w) {
 		w.landed = w.heard = w.takes = w.fires = w.start = w.roundCame = w.startOne = w.landedFirst = w.reaimed = false;
-		lastFromAlong = w.wAlong;
-		return true;
 	}
 
+	/** The coast (`Node::coastReady`): the ramp alone, as `fineAgain` has
+	it, in a wake that hands no screen anything. Then the jack is all there
+	is to make, and it is made from what the last evaluation left: a lone
+	CRV's curve sounded where the walk now stands along it, or the volts
+	that evaluation sounded, which no sample moves by itself, and then the
+	edges and the glide, a sample's at a time (`playVolts`). The CRV is
+	told where the walk stands, as an evaluation tells it, so that when the
+	walk leaves it for the next member on a coasted run it stands where it
+	would have; nothing else is lit and no word is written.
+	Not where the jack is gates or a chord, in Fade, whose mix moves with
+	the ramp, or with a reader of my own to tell, save while my rig predicts
+	(`Host::predict`), where every node of the wake coasts or none does, so
+	a reader reads my jack after my coast as after my evaluation, every
+	reader running in the wake (`readersRun`), coasting or not at all (a
+	Mix, `Mix::coast`); nor on the sample a glide
+	or a band-limited edge ends with no ramp under it, the last wake of its
+	run, which a screen is handed. */
+	enum Coast { COAST_NONE, COAST_VOLTS, COAST_CURVE };
+	Coast coastKind = COAST_NONE;
+	// The volts the last evaluation sounded, a channel each, before the
+	// edges and the glide.
+	float naive[PORT_MAX_CHANNELS] = {};
+	int naiveN = 0;
+	void keepCoast(const Sound& snd, const ThisWake& w) {
+		const bool curve = stoodWork && (stoodWork->traits & tree::T_CRV);
+		coastKind = (isRead() && !ecoOn(ECO_PREDICT)) || snd.type != Sound::VOLTS || w.fade || fadeTo ? COAST_NONE
+		            : !curve                                                     ? COAST_VOLTS
+		            : naiveN == 1 && !routeWork                                  ? COAST_CURVE
+		                                                                         : COAST_NONE;
+	}
+	bool coastReady(const ProcessArgs& args) override {
+		voiceNow = voiceReady(args);
+		if (voiceNow)
+			return true;
+		if (coastKind == COAST_NONE || !fineReady || relaxed(holding) || lateAt >= 0 || (isRead() && !(predictNow && readersRun())))
+			return false;
+		float p[6];
+		wakeParams(p);
+		for (int i = 0; i < 6; i++)
+			if (p[i] != fineParams[i])
+				return false;
+		Writer::Seen seen;
+		if (!rampAlone(args, seen))
+			return false;
+		// What I wake for stands as the evaluation left it (`wantsTick`).
+		const bool ramps = fineWork && (wr.ramping(args.frame) || (silentWork && wr.liveRamping(args.frame)));
+		return ramps == rampsFine && (ramps || slewLeft > 1 || blepTail > 1);
+	}
+	/** It keeps nothing of its own: a Seq that coasted stands, at the next
+	evaluation's end, byte for byte as one that evaluated every sample. */
+	void coast(const ProcessArgs& args) override {
+		restUntil = 0; // a sleep is said again by the next sample that asks no wake
+		if (voiceNow && voice(args))
+			return;
+		voiceOff();
+		// The walk's along kept in `fineWas` as a fine wake keeps it, so a
+		// look finds it where a Seq that evaluated every sample has it.
+		const Writer::Seen now = wr.at(args.frame);
+		alongNow(fineWas, stairAhead(args.frame, now));
+		readFresh(args.frame, false);
+		dueTurn(args.frame);
+		ThisWake w = fineWas;
+		float v[PORT_MAX_CHANNELS];
+		int n = naiveN;
+		if (coastKind == COAST_CURVE) {
+			Sound o;
+			o.fresh();
+			stoodWork->standsAt(lane, w.along);
+			stoodWork->soundAlong(w.along, o);
+			n = jackVolts(o, v);
+		}
+		else
+			for (int c = 0; c < n; c++)
+				v[c] = naive[c];
+		playVolts(v, n, w, args);
+		setFine(wantsFine());
+		composed();
+		armVoice(args, w);
+	}
+
+	/** Eco's voice (stage two of the prediction, notes/eco-ledger.md): a
+	coast on Eco's straight line (`ecoLineFrame`) made from the few things
+	that move on it, every other part of the sample standing as the coast
+	before left it. Armed at the end of a coast that played the line, while
+	my rig predicts, for the frames until the walk next leaves its ramp
+	(`voiceUntil`), found once by walking the very predicate the coast asks
+	every sample (`rampHeld`) to the frame. Then a sample is the writer's
+	along on the step it stands in (`Writer::alongAt`), the curve read
+	there, the line's filtered value and the fields the next frame reads,
+	which are the ones `ecoLineFrame` writes: no census, no writer asked for
+	what it shows, no copy of the wake. With the ring table on
+	(`ECO_RING`) it is armed after an edge as well, while the band-limit
+	rings the edge out, and plays those frames from the table
+	(`ecoRingFrame`) until the line has settled. Anything else ends it on its sample
+	and the coast or the evaluation takes that sample whole: an evaluation
+	(`evaluate`), a sample I did not coast, a setting of mine moved, a hand
+	on a screen, my reader not running, the rig no longer predicting, or a
+	frame the line would not have taken (`continuesTo`). */
+	bool voiceOn = false, voiceNow = false;
+	int64_t voiceLast = -1;  // the last frame the voice or its arming coast played
+	int64_t voiceUntil = -1; // the first frame the walk leaves its ramp
+	int64_t voiceK = 0;      // the wholes past the writer's place the walk stands
+	bool voiceBack = false;  // the curve read backward along its place
+	bool voiceFlip = false;  // and as the band-limit reads it (`limitVolts`)
+	bool rampHeld(int64_t frame) {
+		Writer::Seen seen;
+		if (!rampAloneAt(frame, seen))
+			return false;
+		const bool ramps = fineWork && (wr.ramping(frame) || (silentWork && wr.liveRamping(frame)));
+		return ramps && ramps == rampsFine;
+	}
+	void armVoice(const ProcessArgs& args, const ThisWake& w) {
+		if (!predictNow || coastKind != COAST_CURVE || naiveN != 1 || w.silent || w.turning != fineTurned ||
+		    !(ecoLine.skipping || ecoRing.at(args.frame + 1, ecoLine)) || blepFrame != args.frame || blepN != 1 || slewLeft > 0 ||
+		    wr.armed || !rampsFine || !stoodWork)
+			return;
+		// The first frame the ramp no longer holds: doubled out, then halved
+		// back, the predicate the same at every frame it is asked.
+		int64_t good = args.frame, span = 1;
+		while (span < (int64_t)1 << 30 && rampHeld(good + span)) {
+			good += span;
+			span *= 2;
+		}
+		int64_t bad = good + span;
+		while (bad - good > 1) {
+			const int64_t mid = good + (bad - good) / 2;
+			(rampHeld(mid) ? good : bad) = mid;
+		}
+		if (bad <= args.frame + 1)
+			return;
+		voiceOn = true;
+		voiceLast = args.frame;
+		voiceUntil = bad;
+		voiceK = fineWas.place - wr.whole;
+		voiceBack = alongBack(fineTurned ? fineFromStep : fineWas.place, count, dir);
+		voiceFlip = alongBack(fineWas.turning ? fineWas.tPlace : fineWas.place, count, dir);
+	}
+	bool voiceReady(const ProcessArgs& args) {
+		if (!voiceOn)
+			return false;
+		if (args.frame != voiceLast + 1 || args.frame >= voiceUntil || !predictNow || relaxed(holding) || !readersRun()) {
+			voiceOff();
+			return false;
+		}
+		float p[6];
+		wakeParams(p);
+		for (int i = 0; i < 6; i++)
+			if (p[i] != fineParams[i]) {
+				voiceOff();
+				return false;
+			}
+		return true;
+	}
+	/** The voice ended, every field of it back where a Seq that never
+	coasted has it. */
+	void voiceOff() {
+		voiceOn = voiceNow = voiceBack = voiceFlip = false;
+		voiceLast = voiceUntil = -1;
+		voiceK = 0;
+	}
+	/** One sample of the voice, or false where the line would not take
+	this frame, which the coast then plays whole. */
+	bool voice(const ProcessArgs& args) {
+		const int64_t frame = args.frame;
+		const double wAlong = wr.alongAt(frame, voiceK);
+		const double fromAlong = fineTurned ? throughOf(fineFromStep, fineWas.place, wAlong, fineTurn) : wAlong;
+		float along = clamp((float)fromAlong, 0.f, 1.f);
+		if (voiceBack)
+			along = 1.f - along;
+		// The curve, a straight line as it stands now (`straightAlong`):
+		// asked afresh every sample, so a CRV moved by anything at all is
+		// read as it is.
+		Cartridge::StraightLine line;
+		if (!stoodWork->straightAlong(line))
+			return false;
+		float v = line.volts(along);
+		// After an edge, its ring from the table; else Eco's line.
+		const int ringK = ecoRing.at(frame, ecoLine);
+		if (v == blepWas[0] || !(ringK ? ecoRingTakes(v, frame) : ecoLine.continuesTo(v)))
+			return false;
+#ifdef ATOMIC_DEV
+		if (tree::checkQuiet) {
+			Sound o;
+			o.fresh();
+			stoodWork->soundAlong(along, o);
+			if ((!rampHeld(frame) || wr.at(frame).along != wAlong || sane(o.lineVolts()) != v) && tree::quietBroken++ < 5)
+				fprintf(stderr, "checkQuiet: Eco's voice of %s off its ramp at %lld\n", nodeName().c_str(), (long long)frame);
+		}
+#endif
+		stoodWork->standsAt(lane, along);
+		// The wake for the ramp alone, worked on in place as a fine wake
+		// works on it (`alongNow`).
+		ThisWake& w = fineWas;
+		w.wAlong = w.wOwnAlong = wAlong;
+		w.tAlong = fromAlong;
+		lastFromAlong = fromAlong;
+		if (ringK)
+			ecoRingFrame(v, w, frame, stoodWork, voiceFlip, ringK);
+		else
+			ecoLineFrame(v, w, frame, stoodWork, voiceFlip);
+		slew(&v, 1, w.sounding, frame, args.sampleRate);
+		cvJack->setVoltage(v, 0);
+		voiceLast = frame;
+		setFine(wantsFine());
+		composed();
+		return true;
+	}
+	/** Fine while the ramp is played every sample, a glide runs or a
+	band-limited edge rings out (`evaluate`). */
+	bool wantsFine() const { return fineWork || slewLeft > 0 || blepTail > 0; }
+
 	ThisWake wholeWas; // a whole wake's, kept where it is worked on
+	/** Woken asleep with a cable in PHASE, unasked on this frame: the jack
+	stood still on it too, or its move had asked me (`sleepUntil`). */
+	void phaseHeardStill(const ProcessArgs& args) {
+		if (phasedAt && heardAt != args.frame && ecoOn(ECO_SLEEP) && inputs[PHASE_INPUT].isConnected())
+			phaseStillAt = args.frame;
+	}
 	void evaluate(const ProcessArgs& args) override {
+		// An evaluation ends the voice and leaves none of it: a wake that is
+		// not late is always an evaluation, so a look finds me as a Seq
+		// that never coasted stands (the late invariant, sim/fuzz.cpp).
+		phaseHeardStill(args);
+		voiceOff();
 		const bool fine = fineAgain(args);
 		if (!fine) {
+			readFresh(args.frame, true);
 			wholeWas = census(args);
 			haltAndTurn(wholeWas, args);
 			place(wholeWas);
 			keepForFine(wholeWas);
+			dueTurn(args.frame);
 		}
 		ThisWake& w = fine ? fineWas : wholeWas;
 		decideLate(w, args);
@@ -3607,7 +4716,8 @@ wake every sample. Plain fields, the engine's. */
 		// such a wake as a lone writer, and where another Seq walks its
 		// block the clear took that one's lanes, and that one sat the wake
 		// out and never wrote them again.
-		setFine(fineWork || slewLeft > 0 || blepTail > 0);
+		setFine(wantsFine());
+		keepCoast(snd, w);
 		gatesWork = gates;
 		// CVs and Atns both preview: a lane held on an Atn the playhead is
 		// not on is heard at once, as a fader held on a CV is.
@@ -3618,11 +4728,13 @@ wake every sample. Plain fields, the engine's. */
 		// inside its window fires the jack only where its pulse had not: a
 		// pulse already sent stays the one.
 		if (fires && pulses(w, snd) && !(w.reaimed && trigFired && trigBegan == w.began)) {
-			trig.fire(outputs[STEP_OUTPUT], args, fireFrames(args, w.reaimed));
+			trig.fireOne(0, fireFrames(args, w.reaimed), gatePercent());
+			pulseOut->setVoltage(trig.mask() ? TRIG_VOLTS : 0.f);
 			trigFired = true;
 			trigBegan = w.began;
 		}
 		if (fires && !w.reaimed && lastFireAt != args.frame) {
+			fireBefore = prevFireAt;
 			prevFireAt = lastFireAt;
 			lastFireAt = args.frame;
 		}
@@ -3632,6 +4744,12 @@ wake every sample. Plain fields, the engine's. */
 		if (fine && tree::checkQuiet && !wr.stillAsAsked() && tree::quietBroken++ < 5)
 			fprintf(stderr, "checkQuiet: a fine wake moved the writer of %s\n", nodeName().c_str());
 		nextDue = drive != DRIVE_TIME ? -1 : fine ? wr.nextEventStill(args.frame) : wr.nextEvent(args.frame);
+		// A start's exemption from the closed top ends on the next sample,
+		// the playhead moving by itself where the walk stood still: that
+		// sample is a wake, or the start's place stood until any wake at all,
+		// a reparse's, moved it (`Placing::lapses`).
+		if (startLapses && (nextDue < 0 || nextDue > args.frame + 1))
+			nextDue = args.frame + 1;
 		rampsFine = drive == DRIVE_TIME && fineWork && (wr.ramping(args.frame) || (silentWork && wr.liveRamping(args.frame)));
 		headCount = count;
 		// A reset armed: the cells name the step still playing, the arm mark
@@ -3644,6 +4762,9 @@ wake every sample. Plain fields, the engine's. */
 		headColor = color;
 		headDrive = drive;
 		headPhased = phased;
+		composed();
+		restUntil = sleepUntil(args.frame); // what it moved, said again
+		mayRest = controlWork; // held, so Eco's resting SEQs may be asked (`rests`)
 	}
 
 	/** Whether this landing sends the pulse jack's pulse (`PulseJack`): EOC

@@ -147,6 +147,7 @@ struct Qnt final : Cartridge, QuantFace, Probe {
 		EXPANDED_PARAM, // whether the keyboard has ever shown more than its first octave
 		OUT_VARIANT_PARAM, // the OUT jack's variant while a Seq steps me, its arrows' alone, a CV's (`stepJacks`)
 		IN_VARIANT_PARAM,  // and the IN jack's (`stepIns`)
+		GATE_PARAM,        // the gate pie over TRG, how long its pulses stand (`configGate`)
 		PARAMS_LEN
 	};
 	enum InputId {
@@ -582,6 +583,7 @@ struct Qnt final : Cartridge, QuantFace, Probe {
 		// nothing, as though it were not there.
 		configSwitch(OUT_VARIANT_PARAM, 0.f, STEP_OUTS - 1, STEP_OUT, "Output variant", {"OUT", "TRG"});
 		stepJacks(CV_OUTPUT, OUT_VARIANT_PARAM);
+		configGate(GATE_PARAM);
 		configSwitch(IN_VARIANT_PARAM, 0.f, STEP_INS - 1, STEP_SET, "Input variant", {"SET", "JUMP"});
 		stepIns(IN_VARIANT_PARAM);
 	}
@@ -2069,7 +2071,7 @@ struct QntPanel : Panel {
 		const ModeFlash& f = outs.latest(flash);
 		drawPlate(args, this, "QNT", mm2px(SCREEN_Y), mm2px(SCREEN_H), f.word, f.weight());
 		drawCaption(args.vg, CX, IN_CAP_Y, outs.inWord(), INK);
-		drawOutBlock(args.vg, BLOCK_Y, BLOCK_H);
+		drawOutBlock(args.vg, BLOCK_Y, BLOCK_H, outs.tabs());
 		drawCaption(args.vg, CX, FOOT_CAP_Y, outs.word(), PALE);
 	}
 };

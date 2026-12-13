@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 /** The cartridge: a member of its kind's block (a CV, a Qnt, an Atn, a
@@ -16,8 +17,15 @@ the published half its screens read. */
 namespace rig {
 
 /** The most playheads one block registers (`addLane`): each a lane with
-its colour, its light and its halo. */
-constexpr int MAX_LANES = 7;
+its colour, its light and its halo, one for every channel a cable can carry,
+so a poly cable's channel n always names a lane of its own. */
+constexpr int MAX_LANES = PORT_MAX_CHANNELS;
+/** The lanes a member's screen is told of (`packLanes`), four bits of colour
+each in one word: past them a playhead plays and is not drawn. */
+constexpr int MAX_DRAWN_LANES = 7;
+/** A bit a lane. */
+using LaneBits = uint16_t;
+static_assert(MAX_LANES <= 16, "LaneBits holds a bit a lane");
 
 /** What the Seqs walking a member route into it (`MemberFace::route`), kept a
 lane each, so every Seq's word stands until that Seq changes it: two Seqs
@@ -28,12 +36,24 @@ last) parted. What the member plays is the
 sum of the lanes routing it, added in lane order so it never depends on
 which Seq woke first, as many voices as the widest, a mono lane held across
 the others' voices as an Atn holds a mono route; one lane alone is that
-lane's volts exactly. Cleared at every parse, where the lanes are dealt
-again. */
+lane's volts exactly. A parse keeps it, on trust, as it keeps a CV's word
+(`Atn::settle`): the router speaks at the Seq's wake, after mine, so a parse
+that forgot it would play my first wake after it unrouted, a click of one
+sample on my jack and on whatever gathers it. Over the finished parse the
+lanes no Seq was dealt are forgotten (`keepDealt`), and each lane dealt is
+replaced by the first word its Seq says, at the first wake every node of a
+fresh parse is at; the same word again moves nothing. */
 struct Routed {
-	uint8_t on = 0; // a bit per lane routing me
-	int laneN[MAX_LANES] = {};
-	float laneV[MAX_LANES][PORT_MAX_CHANNELS] = {};
+	LaneBits on = 0; // a bit per lane routing me
+	/** A lane's word: how many voices, and their volts. */
+	struct Lane {
+		int n = 0;
+		float v[PORT_MAX_CHANNELS] = {};
+	};
+	// Every lane's word, a kilobyte at sixteen lanes, kept out of line: held
+	// inline it pushed every field after it a kilobyte on in every cartridge,
+	// and a rig of Qnts that routes nothing ran half again slower for it.
+	std::unique_ptr<Lane[]> lanes{new Lane[MAX_LANES]()};
 	int n = 1;                     // the sum's voices
 	float v[PORT_MAX_CHANNELS] = {}; // the sum
 	bool any() const { return on != 0; }
@@ -44,29 +64,42 @@ struct Routed {
 		if (lane < 0 || lane >= MAX_LANES)
 			return false;
 		k = clamp(k, 1, PORT_MAX_CHANNELS);
-		const uint8_t bit = (uint8_t)(1u << lane);
-		if (to == ((on & bit) != 0) && (!to || (k == laneN[lane] && std::equal(volts, volts + k, laneV[lane]))))
+		const LaneBits bit = (LaneBits)(1u << lane);
+		if (to == ((on & bit) != 0) && (!to || (k == lanes[lane].n && std::equal(volts, volts + k, lanes[lane].v))))
 			return false;
-		on = to ? (uint8_t)(on | bit) : (uint8_t)(on & ~bit);
-		laneN[lane] = k;
-		std::copy(volts, volts + k, laneV[lane]);
+		on = to ? (LaneBits)(on | bit) : (LaneBits)(on & ~bit);
+		lanes[lane].n = k;
+		std::copy(volts, volts + k, lanes[lane].v);
+		sum();
+		return true;
+	}
+	/** Over a finished parse, `dealt` lanes walking me: the words of the
+	lanes past them, which no Seq will say again, forgotten. */
+	void keepDealt(int dealt) {
+		const LaneBits keep = dealt >= MAX_LANES ? on : (LaneBits)(on & ((1u << std::max(dealt, 0)) - 1u));
+		if (keep == on)
+			return;
+		on = keep;
+		sum();
+	}
+	void clear() { on = 0; }
+
+private:
+	/** The lanes routing, lowest first, by their bits alone. */
+	void sum() {
 		n = 1;
-		for (int l = 0; l < MAX_LANES; l++)
-			if (on & (1u << l))
-				n = std::max(n, laneN[l]);
+		for (unsigned m = on; m; m &= m - 1)
+			n = std::max(n, lanes[__builtin_ctz(m)].n);
 		bool first = true;
-		for (int l = 0; l < MAX_LANES; l++) {
-			if (!(on & (1u << l)))
-				continue;
+		for (unsigned m = on; m; m &= m - 1) {
+			const Lane& l = lanes[__builtin_ctz(m)];
 			for (int c = 0; c < n; c++) {
-				const float x = laneN[l] == 1 ? laneV[l][0] : c < laneN[l] ? laneV[l][c] : 0.f;
+				const float x = l.n == 1 ? l.v[0] : c < l.n ? l.v[c] : 0.f;
 				v[c] = first ? x : v[c] + x;
 			}
 			first = false;
 		}
-		return true;
 	}
-	void clear() { on = 0; }
 };
 
 /** What each lane has fired for its reader's serial of steps begun, so a
@@ -122,9 +155,13 @@ struct Cartridge : Member, MemberFace {
 	// The playhead lanes over my whole block: how many Seqs walk it, which
 	// colour each lane wears, and which lanes are standing on me right now.
 	// Count in the low 4 bits, then a lit bit per lane from bit 4, then a
-	// 4-bit colour per lane from bit 11. Stable across the block, so every
-	// member of it divides its screen the same way.
+	// 4-bit colour per lane from bit 11, then a halo bit per lane from bit
+	// 39, and bit 46 for a lane past the drawn ones lit here (`UNDRAWN_LIT`).
+	// Stable across the block, so every member of it divides its screen the
+	// same way.
 	std::atomic<uint64_t> lanesPacked{0};
+	static constexpr uint64_t UNDRAWN_LIT = (uint64_t)1 << 46;
+	static_assert(39 + MAX_DRAWN_LANES <= 46, "the halo bits end before UNDRAWN_LIT");
 	// And how strongly each lane's playhead stands here, where a Seq in Fade
 	// weighs two members of the block (`weigh`): nine bits a lane from bit
 	// 9 x lane, how far it is dimmed in 255ths, nought full, and whether its
@@ -177,10 +214,31 @@ struct Cartridge : Member, MemberFace {
 	ends is a change like any other: the only thing here the rig cannot see
 	as a jack or a param, so it is the only thing the hold subscribes for.
 	The press itself arrives as a poke from the widget that wrote it. */
-	bool wantsTick() override { return holdUntil >= 0 || hoverUntil >= 0 || trigHigh != 0; }
-	bool everySample(const ProcessArgs& args) override {
+	bool wantsTick() final { return busy() || trigs.any() || pulsesTick(); }
+	/** What asks the tick besides a pulse: a member's own (its glides, its
+	meter) beside the press and the hover. */
+	virtual bool busy() { return holdUntil >= 0 || hoverUntil >= 0; }
+	/** A member's own pulses beside its step's (a Trg's rings): whether any
+	stands, and the first frame one of them moves by itself. */
+	virtual bool pulsesTick() { return false; }
+	virtual int64_t pulsesNext(int64_t frame) { return INT64_MAX; }
+	/** A member's own sample, after mine. */
+	virtual bool sample(const ProcessArgs& args) { return false; }
+	/** Each sample: the base, then the member's own; and with Eco's sleep
+	(`ECO_SLEEP`), where a pulse standing is the only thing that asks the
+	tick, a rest until the first of them moves, a fall being an event as a
+	rise is, so a pulse a gate pie holds long keeps no rig awake. Nothing
+	standing, no rest: the tick is not asked at all; and IN heard for JUMP
+	hears every sample, so it never rests. */
+	bool everySample(const ProcessArgs& args) final {
+		const bool woke = baseSample(args) | sample(args);
+		const bool onlyPulses = (trigs.any() || pulsesTick()) && !busy() && !cv.lent && stepIn() != STEP_JUMP;
+		restUntil = !woke && onlyPulses && ecoOn(ECO_SLEEP) ? std::max(std::min(trigs.next(), pulsesNext(args.frame)), args.frame + 1) : 0;
+		return woke;
+	}
+	bool baseSample(const ProcessArgs& args) {
 		// A step's jacks cost a test each where their variants are off: no
-		// trigger high, and IN neither in JUMP nor lent to it, where
+		// pulse high, and IN neither in JUMP nor lent to it, where
 		// `hearJumps` would only find nothing to hear (`jumpHigh` is
 		// nought whenever the cable is not lent).
 		tickStepJack(args);
@@ -264,12 +322,10 @@ struct Cartridge : Member, MemberFace {
 	int stepOutSet() const {
 		return stepOutParam >= 0 ? clamp(wholeOf(params[stepOutParam].value), 0, STEP_OUTS - 1) : STEP_OUT;
 	}
-	// The triggers, one a playhead: lane n's high until frame
-	// `trigUntil[n]`, the length the Seq striking me gives its own
-	// (`Seq::fireFrames`), while bit n of `trigHigh` says so, so a step no
-	// trigger is high on asks nothing of a sample.
-	int64_t trigUntil[MAX_LANES] = {};
-	uint8_t trigHigh = 0;
+	// The pulses, one a playhead, lane n's standing by my gate pie over the
+	// pulse the Seq striking me fires (`Seq::fireFrames`), so a step no pulse
+	// is high on asks nothing of a sample.
+	Gates<MAX_LANES> trigs = Gates<MAX_LANES>::keepingLongest(); // a step's trigger always kept the later fall
 	Strikes stepStrikes;
 	/** The jack written whole as the variant says, from the triggers as they
 	stand: at a publish, a strike, a preview and a trigger's end alike, so
@@ -290,36 +346,36 @@ struct Cartridge : Member, MemberFace {
 		const int n = std::max(nlanes, 1);
 		o.setChannels(n);
 		for (int c = 0; c < n; c++)
-			o.setVoltage((trigHigh >> c) & 1 ? TRIG_VOLTS : 0.f, c);
+			o.setVoltage((trigs.mask() >> c) & 1 ? TRIG_VOLTS : 0.f, c);
 	}
 	/** A member's publish: whether the variant wrote the jack, so the
 	member writes its OUT only where it did not. */
 	bool stepJackWrites() {
 		if (stepOut() == STEP_OUT) {
-			trigHigh = 0; // a trigger left over from a Seq gone or a variant turned
+			trigs.clear(); // a pulse left over from a Seq gone or a variant turned
 			return false;
 		}
 		writeTriggers();
 		return true;
 	}
-	/** Lane `lane`'s trigger fired, ending on frame `until`. */
-	void fireStep(int lane, int64_t until) {
+	/** Lane `lane`'s pulse fired by `f`, standing by my gate pie; a rest
+	said before it is over, as the pulse moves on its own now. */
+	void fireStep(int lane, const Fire& f) {
 		if (lane < 0 || lane >= nlanes)
 			return;
 		written();
-		const uint8_t bit = (uint8_t)(1u << lane);
-		trigUntil[lane] = trigHigh & bit ? std::max(trigUntil[lane], until) : until;
-		trigHigh |= bit;
+		trigs.fireOne(lane, f, gatePercent());
+		restUntil = 0;
 		writeStepJack();
 	}
-	void struck(int lane, int sub, int64_t until, uint32_t began, bool again, bool held, bool cycles) override {
+	void struck(int lane, int sub, const Fire& f, uint32_t began, bool again, bool held, bool cycles) override {
 		if (stepOut() == STEP_OUT || !stepStrikes.take(lane, 1, began, again))
 			return;
-		fireStep(lane, until);
+		fireStep(lane, f);
 	}
-	void previewed(int lane, int64_t until) override {
+	void previewed(int lane, const Fire& f) override {
 		if (stepOut() != STEP_OUT)
-			fireStep(lane, until);
+			fireStep(lane, f);
 	}
 	// The IN jack's variant, the same way: SET standing alone or past every
 	// Seq, the param kept.
@@ -345,7 +401,7 @@ struct Cartridge : Member, MemberFace {
 	tree::Node* walkers[MAX_LANES] = {};
 	int walkerLane[MAX_LANES] = {};
 	int nwalkers = 0;
-	uint8_t jumpWaiting = 0;
+	LaneBits jumpWaiting = 0;
 	/** At the parse, after `addLane`: `seq` walks me as playhead `lane`,
 	counted from nought as the rig numbers them, -1 past the last. */
 	void walkedBy(tree::Node* seq, int lane) {
@@ -353,6 +409,15 @@ struct Cartridge : Member, MemberFace {
 			return;
 		walkers[nwalkers] = seq;
 		walkerLane[nwalkers++] = lane;
+	}
+	/** Whether a step my pulses are a share of is known (`Member::clocksSteps`):
+	a Seq walking me knows its own, so standing alone, or walked by none
+	that is driven, I know none. */
+	bool stepKnown() const {
+		for (int i = 0; i < nwalkers; i++)
+			if (static_cast<const Member*>(walkers[i])->clocksSteps)
+				return true;
+		return false;
 	}
 	/** On every sample my IN moves, and on every stir, which a variant
 	turned and a parse both are: the cable lent while JUMP is in force, the
@@ -383,7 +448,7 @@ struct Cartridge : Member, MemberFace {
 		for (int i = 0; i < nwalkers; i++) {
 			const int l = walkerLane[i];
 			if (n == 1 || (l >= 0 && l < PORT_MAX_CHANNELS && ((rose >> l) & 1))) {
-				jumpWaiting |= (uint8_t)(1u << i);
+				jumpWaiting |= (LaneBits)(1u << i);
 				walkers[i]->markJump();
 			}
 		}
@@ -393,7 +458,7 @@ struct Cartridge : Member, MemberFace {
 	bool takeJump(const tree::Node* seq) {
 		for (int i = 0; i < nwalkers; i++)
 			if (walkers[i] == seq && ((jumpWaiting >> i) & 1)) {
-				jumpWaiting &= (uint8_t) ~(1u << i);
+				jumpWaiting &= (LaneBits) ~(1u << i);
 				return true;
 			}
 		return false;
@@ -407,15 +472,9 @@ struct Cartridge : Member, MemberFace {
 
 	/** The channels my jack means, its own `own` under OUT (`channelsMeant`). */
 	int stepWidth(int own) const { return stepOut() == STEP_TRG ? std::max(nlanes, 1) : own; }
-	/** The triggers ended on their frames. */
+	/** The pulses fallen, or risen where owed, on their frames. */
 	void tickStepJack(const ProcessArgs& args) {
-		if (!trigHigh)
-			return;
-		const uint8_t was = trigHigh;
-		for (int l = 0; l < MAX_LANES; l++)
-			if (((trigHigh >> l) & 1) && args.frame >= trigUntil[l])
-				trigHigh &= (uint8_t) ~(1u << l);
-		if (trigHigh != was)
+		if (trigs.any() && trigs.tick(args.frame))
 			writeStepJack();
 	}
 
@@ -515,7 +574,7 @@ struct Cartridge : Member, MemberFace {
 		nlanes = 0;
 		nwalkers = 0;
 		jumpWaiting = 0;
-		routed.clear();
+		// `routed` is kept through the parse (`Routed`, `parsed`).
 		// Whoever fed me is settling too, and feeds me again if still there.
 		feedSeen = false;
 		unfeed();
@@ -686,6 +745,7 @@ struct Cartridge : Member, MemberFace {
 	bool readByAny() const { return (told() & tree::TOLD_BLOCK) != 0; }
 	void parsed(const tree::Left& left, int pass) override {
 		if (pass == 0) {
+			routed.keepDealt(nlanes);
 			fedBefore.clear();
 			if (Member* p = at(sPoly))
 				for (int i = p->place + 1; i < place; i++) {
@@ -712,17 +772,20 @@ struct Cartridge : Member, MemberFace {
 		return nlanes++;
 	}
 	/** Whether a playhead is standing on me this wake: a lane of mine is
-	lit. A claimed member is not acting on the rig, but the one a playhead
-	stands on is the one the rig is hearing, so it shows live. */
+	lit, drawn or past the drawn ones. A claimed member is not acting on the
+	rig, but the one a playhead stands on is the one the rig is hearing, so
+	it shows live. */
 	bool underPlayhead() const {
-		return ((relaxed(lanesPacked) >> 4) & 0x7f) != 0;
+		const uint64_t p = relaxed(lanesPacked);
+		return ((p >> 4) & 0x7f) != 0 || (p & UNDRAWN_LIT) != 0;
 	}
 	/** What every screen of a member asks before it dims itself: acting on
 	the rig, or standing under a playhead. One rule, one place. */
 	bool liveNow() const { return relaxed(actingNow) || underPlayhead(); }
 	void packLanes() {
 		uint64_t lanes = 0, weights = 0;
-		for (int i = 0; i < nlanes; i++) {
+		const int drawn = std::min(nlanes, MAX_DRAWN_LANES);
+		for (int i = 0; i < drawn; i++) {
 			lanes |= (uint64_t)clamp(laneColor[i], 0, MAX_COLORS - 1) << (11 + 4 * i);
 			if (laneLit[i])
 				lanes |= (uint64_t)1 << (4 + i);
@@ -730,7 +793,10 @@ struct Cartridge : Member, MemberFace {
 				lanes |= (uint64_t)1 << (39 + i);
 			weights |= ((uint64_t)laneDim[i] | (laneDimHalo[i] ? 0x100u : 0u)) << (9 * i);
 		}
-		lanes |= (uint64_t)nlanes;
+		lanes |= (uint64_t)drawn;
+		for (int i = drawn; i < nlanes; i++)
+			if (laneLit[i])
+				lanes |= UNDRAWN_LIT;
 		// Nothing weighed now or last time: the lanes alone, one word.
 		if (weights == 0 && weightsWas == 0) {
 			lanesPacked.store(lanes, std::memory_order_relaxed);
@@ -766,6 +832,7 @@ struct Cartridge : Member, MemberFace {
 	`publishReads` in Tree.hpp for why it is not done as it is worked out. */
 	void publishReads() override {
 		packLanes();
+		stepKnownNow.store(stepKnown(), std::memory_order_relaxed);
 		readersPacked.store(readersWork, std::memory_order_relaxed);
 		shownColorWork = colorRead >= 0 ? colorRead : colorWork >= 0 ? colorWork : restColor();
 		shownColorNow.store(shownColorWork, std::memory_order_relaxed);

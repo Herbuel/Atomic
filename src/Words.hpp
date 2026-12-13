@@ -35,7 +35,7 @@ RACK_MOD_CTRL_NAME and RACK_MOD_SHIFT_NAME so Windows and Linux read Ctrl,
 never a value. A gesture whose words change with the part's state (join or
 split) is declared once for each, and the part attaches the one that holds. */
 enum class On { Click, Double, Drag, Scroll, Key, Cable, Menu };
-enum class Mod { None, Shift, Command, Alt, ShiftCommand, CommandOrAlt };
+enum class Mod { None, Shift, Command, ShiftCommand };
 enum class Rank { Invented, Block, Known, Rare };
 struct Gesture {
 	On on;
@@ -266,6 +266,26 @@ inline const Gesture G_VARIANT_ONE = declare(On::Click, Mod::Command, Rank::Inve
 set alike, a stack of playheads over one block. */
 inline const Gesture G_VARIANT_SEQS = declare(On::Click, Mod::Command, Rank::Block, RACK_MOD_CTRL_NAME "-click: every SEQ beside alike");
 
+/** A gate pie's strokes (`Member::configGate`), which a lamp's face does not
+say: a plain drag sets the length a percent at a time, said because a lamp
+does not look like a control one drags; shift lands on the tenths, as shift
+takes a gain by 0.1. A step's pie is set on every step of its block alike,
+as a click on a jack's variant arrows sets the block, command keeping a
+stroke or a double click's reset to this step alone (`G_VARIANT_ONE`'s
+chord); a SEQ's own pie is its own, command taking the stroke to every SEQ
+beside it. */
+/** A double click on a pie toggles: at the trigger it sets a half-step
+gate, anywhere else back to the trigger (`EdgeLampParam::fromDefault`). */
+inline const Gesture G_GATE_DOUBLE = declare(On::Double, Mod::None, Rank::Invented, "Double-click: trigger or half gate");
+inline const Gesture G_GATE_DRAG = declare(On::Drag, Mod::None, Rank::Known, "Drag: gate length");
+inline const Gesture G_GATE_TENTHS = declare(On::Drag, Mod::Shift, Rank::Known, RACK_MOD_SHIFT_NAME "-drag: by tenths");
+inline const Gesture G_GATE_ONE = declare(On::Drag, Mod::Command, Rank::Block, RACK_MOD_CTRL_NAME "-drag or double-click: this step alone");
+inline const Gesture G_GATE_SEQS = declare(On::Drag, Mod::Command, Rank::Block, RACK_MOD_CTRL_NAME "-drag: every SEQ beside alike");
+const char* const GATE_LESSON = "How long each pulse stands: empty, a trigger; set, that share of the step, up to "
+                                "the whole step, a gate that still falls before the next.";
+/** The tenths a shift stroke lands on, a count of percent. */
+const int GATE_TENTH = 10;
+
 /** Where a step arrow goes: `by` along from item `at` of `n`, round the ends,
 the last's next the first and the first's previous the last, so no arrow
 anywhere stops at an end: everything wraps (two items, a Clock's BPM and
@@ -352,6 +372,25 @@ const char* const RIG_SCENE_IN_LESSON =
     "1 V is the first scene, 2 V the second; between two it morphs, a switch or a stepped setting changing halfway.";
 const char* const RIG_SEQS_PLAY_ON = " The SEQs play on.";
 const char* const RIG_RESTARTS = ", restarting the SEQs to its right.";
+/** A Seq's OUT under several playheads, one a channel of its drive cable,
+after the jack's own lesson: how many, and the voices past the sixteenth
+channel left out of the cable, said as the cable's alone since a Mix
+gathering me still sums them (`Seq::voicesOut`), shorter so a chord's
+lesson stays in length. Nothing for one. */
+inline std::string playheadsWords(int heads, int cut) {
+	if (heads < 2)
+		return "";
+	if (cut > 0)
+		return " " + std::to_string(heads) + " playheads, voices in turn; " +
+		       (cut == 1 ? std::string("one past the 16th channel is") : std::to_string(cut) + " past the 16th channel are") +
+		       " left out of the cable.";
+	return " " + std::to_string(heads) + " playheads, one a channel of the drive, their voices one after another.";
+}
+/** REC under several playheads: each records its own channel of a poly
+cable, a mono cable every playhead, and a playhead past a narrower cable's
+last channel nothing (`Seq::recChannel`). */
+const char* const REC_HEADS_WORDS =
+    " Playhead n records channel n, a mono cable every playhead, and none past the cable's last channel.";
 inline std::string rigEnd(const char* lesson, bool seqs) { return std::string(lesson) + (seqs ? RIG_RESTARTS : "."); }
 const char* const RIG_PREV_LESSON = "Recalls the scene before, round from the first to the last";
 const char* const RIG_NEXT_LESSON = "Recalls the next scene, round from the last to the first";
@@ -444,6 +483,14 @@ const char* const GATHER_GREY_ROW = "Grey: this CV's own cable or a drag has tak
 (`Choice`), a format for the kind's name: "group" is the code's word, which
 nothing on the panel explains. */
 const char* const GATHER_GROUP_WORDS = "A group is %s standing side by side, counted from the left.";
+/** A gatherer's strip where a gatherer to its left took some of the kind
+gathered first, which the pool shared out means it never takes back: who
+took them ("A POLY", "POLYs and a MIX") and how many ("one SEQ", "2
+SEQs"). */
+const char* const GATHER_TAKEN = "%s to its left took %s already.";
+/** A gathered row whose SEQ arpeggiates a POLY: its row is the arpeggio,
+not a voice of its own, a Poly's and a Mix's alike. */
+const char* const GATHER_ARP_ROW = "This SEQ arpeggiates the POLY before it.";
 /** What a gatherer's strip says, a Poly's and a Mix's in one wording:
 `name` the strip's, beside the kind
 gathered now; `arrow` an arrow's, which says only that a click changes what is

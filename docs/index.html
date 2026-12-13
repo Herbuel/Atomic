@@ -13,7 +13,8 @@ line: Atomic modules bond on contact: push them edge to edge and they become one
 
 <section class="all" id="modules"><h2>The modules</h2>
 <p>Every Atomic module is designed to be fully functional on its own, even outside the Atomic ecosystem.</p>
-<p>In Rack, Atomic Help at the foot of any module's right-click menu opens its page here and the tutorials that teach it.</p>
+<p>In Rack, Atomic Help at the foot of any module's right-click menu opens its page here and the tutorials that teach it. Atomic Global Settings, just below it, holds what is set once for every Atomic module in every patch: Mouse sensitivity, how fast a drag moves every Atomic screen and pie, and the Optimizer.</p>
+<p>The Optimizer, in Atomic Global Settings, makes the plugin much lighter on the CPU: a slow modulation is worked out in short stretches rather than every sample, a SEQ with nothing due rests until its next step, a rig left alone plays on predicted, and a SEQ playing a saw at audio rate draws its straight stretches by a shortcut; steps, triggers and cables still land on their sample, and your patches sound as they did. It is on for every Atomic module in every patch, saved with no patch; unticked, it stays off for that patch alone and is on again with the next. Keep it on, and turn it off only when debugging or if you suspect it.</p>
 <div class="modules">
 [[card clk | Clock | A clock in BPM or in Hz.
 face clk-alone | BPM
@@ -165,9 +166,9 @@ ex-trigger-multichannel | Trigger Multichannel | eight TRGs stepped together, on
 ex-trigger-polymetric | Trigger Polymetric | three TRGs of different lengths, each with its own SEQ, on one clock.
 ex-trigger-reset-trick | Trigger Reset Trick | a TRG whose steps are cabled to SEQs: a cable out sends a pulse as the playhead passes, a cable in flips the step when a pulse arrives.
 ex-trigger-swing-trick | Trigger Swing Trick | a CRV bending the CLK's rate within each beat, the ATN before it setting how much the triggers swing.
-ex-basic-ad-envelope | Basic AD Envelope | a CLK, a CRV and a SEQ make an attack and decay, fired through the CLK's RESET.
+ex-basic-ad-envelope | Basic AD Envelope | a CLK, a CRV and a SEQ make an attack and decay, fired through the CLK's R.ALL.
 ex-basic-lfo-with-shapes | Basic LFO with Shapes | a CRV read by a SEQ as an LFO, three scenes for sine, triangle and saw, the CLK's OUT for the square.
-ex-detailed-envelope | Detailed Envelope | nine CRVs joined into one envelope, fired by a TRG cabled into the CLK's RESET. An ATN before them sets its range, 0 to 10 V.
+ex-detailed-envelope | Detailed Envelope | nine CRVs joined into one envelope, fired by a TRG cabled into the CLK's R.ALL. An ATN before them sets its range, 0 to 10 V.
 ex-meta-envelope | Meta-Envelope | three CRVs each read by a SEQ, the first two cabled into the third, for envelopes that seldom repeat.
 ex-meta-lfo | Meta-LFO | SEQs reading CRVs at rates of their own and cabled into one another, LFOs moving LFOs.
 ex-pulse-bass-envelope | Pulse Bass Envelope | eight CRVs joined into a short, punchy envelope, a 5 ms slew on the SEQ's output keeping it free of clicks.
@@ -187,7 +188,7 @@ ex-kick-drum | Kick Drum | a TRG firing a phasor, a pitch envelope and a level e
 ex-phase-distortion | Phase Distortion | a CRV and a SEQ make a phasor, bent by a CV, which drives a second CRV and SEQ as an oscillator.
 ex-ring-modulation | Ring Modulation | two oscillators multiplied by a lone ATN.
 ex-super-saw | Super Saw | a CLK in Hz, a CRV for the wave and seven SEQs summed by a MIX.
-ex-sync | Sync | an oscillator after the GAP hard-synced by the one before it, a cable into its RESET.
+ex-sync | Sync | an oscillator after the GAP hard-synced by the one before it, a cable into its S.ALL.
 ex-stereo-bit-crusher | Stereo Bit Crusher | two QNTs dividing the volts, a bit crusher for each side.
 ex-wavefolder | Wavefolder | an ATN's input folded through three CRVs, the ATN setting the drive.
 ex-waveshaper | Waveshaper | an ATN's input shaped by four CRVs, the ATN setting the drive and clamping its output.

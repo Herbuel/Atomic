@@ -427,10 +427,10 @@ struct RigCore : Module, Bonder, Recaller {
 	declines to step on it. Why a window and not the cause itself: a cable
 	carries a voltage and not where it came from, and the pulse may reach me
 	through any module of the patch, so nothing on this side can know which
-	edge a start made. What is exact is its length: every trigger the plugin
-	puts out stands high `pulseFrames` samples, counted in integer frames, so
-	an edge rising inside that many frames of a start is one the start could
-	have made, and one rising later is not. Read only on an edge, so the
+	edge a start made. A start's pulse rises on the start's own sample, a
+	sample later for each cable it travels, so an edge rising within a
+	trigger's millisecond of a start (`pulseFrames`, counted in integer
+	frames) is one the start could have made, and one rising later is not. Read only on an edge, so the
 	members' atomics cost nothing on a quiet sample. */
 	bool echoOfStart(const ProcessArgs& args) {
 		const int64_t within = pulseFrames(args.sampleRate);
@@ -959,20 +959,14 @@ struct RigCore : Module, Bonder, Recaller {
 		cleanData = data;
 	}
 	/** What `m` saves beside its params, as SAVE compares it: its JSON,
-	compact, its keys in order, its reals as a rig file writes them; none
-	where it is no setting (`Member::dataIsSetting`, a Crv's end as drawn). */
+	compact, its keys in order, its reals as a rig file writes them
+	(`Member::settingsDump`), a member's written again only when its key
+	moves (`Member::settingsText`); none where it is no setting
+	(`Member::dataIsSetting`, a Crv's end as drawn). */
 	static std::string settingsData(Module* m) {
 		if (Member* rm = dynamic_cast<Member*>(m))
-			if (!rm->dataIsSetting())
-				return std::string();
-		json_t* dJ = m->dataToJson();
-		if (!dJ)
-			return std::string();
-		char* text = json_dumps(dJ, JSON_COMPACT | JSON_SORT_KEYS | JSON_REAL_PRECISION(9));
-		json_decref(dJ);
-		std::string out = text ? text : "";
-		free(text);
-		return out;
+			return rm->dataIsSetting() ? rm->settingsText() : std::string();
+		return Member::settingsDump(m->dataToJson());
 	}
 	/** Whether the scenes stored, cut to the modules `ids` names, are the
 	file's (`cleanScenes`). SAVE asks it every frame, so the bank is copied

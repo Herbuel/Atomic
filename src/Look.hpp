@@ -524,11 +524,30 @@ keeps its centre and reaches that edge exactly, the corner there square,
 so the block's edge runs straight on into the round and leaves it at the
 round's far point; one beside no corner is `EDGE_TAB_R`. */
 const float EDGE_TAB_R = 1.3f; // mm
+/** Whether a pie on an out block's edge, every gate pie and the slew, is
+drawn in negative space (`paintEdgePie`): its tab a round of the plate bitten
+out of the block, the pie filling it back in the block's own colour, so a
+full one is the block's round again. The old look, the tab standing out of
+the block with a lit lamp in it and the value an arc round the lamp
+(`paintEdgeLamp`), is kept behind false in case he prefers it. */
+constexpr bool PIE_NEGATIVE_SPACE = true;
 struct EdgeTab {
 	float yMm;
 	int side;
 	int meets = 0;
+	bool pie = false; // a pie stands on it: bitten out of the block (`PIE_NEGATIVE_SPACE`)
 };
+/** The tab on a block's top corner, on `side`, for the block opening at
+`blockY`: its round reaching the block's top at a square corner, its radius
+the block's lip, so on a block of one jack it stands level with that jack's
+caption. The one place a lamp on a top corner is put, the ATN's clamp and
+every gate pie alike, so the two are one part wherever they stand. */
+inline EdgeTab cornerTab(float blockY, int side) { return {blockY + BLOCK_LIP, side, -1}; }
+/** A tab's radius where no block is at hand to measure it, a pie's
+(`paintEdgePie`): one meeting the top is a corner tab (`cornerTab`), the
+block's lip; one beside no corner `EDGE_TAB_R`. One meeting the foot is the
+block's to measure (`drawOutBlock`), and no pie stands there. */
+inline float tabRadiusMm(const EdgeTab& e) { return e.meets < 0 ? BLOCK_LIP : EDGE_TAB_R; }
 /** The out block, and the tabs standing on it now: one outline, filled
 once, so where a tab leaves the block there is one edge and no seam of two
 shapes laid over each other. A corner no tab meets is round, its curve the
@@ -564,7 +583,13 @@ inline void drawOutBlock(NVGcontext* vg, float yMm, float hMm, std::vector<EdgeT
 		auto tab = [&](const EdgeTab& e) {
 			const float cy = mm2px(e.yMm);
 			const float rad = e.meets < 0 ? cy - t : e.meets > 0 ? b - cy : mm2px(EDGE_TAB_R);
-			nvgArc(vg, e.side < 0 ? l : r, cy, rad, e.side * -0.5f * pi + pi, e.side * -0.5f * pi, NVG_CCW);
+			// A pie's tab turns into the block instead, a bite of the plate
+			// (`PIE_NEGATIVE_SPACE`); on a top corner the bite is no part of
+			// the outline (below).
+			if (PIE_NEGATIVE_SPACE && e.pie && e.meets < 0)
+				return;
+			const int way = PIE_NEGATIVE_SPACE && e.pie ? NVG_CW : NVG_CCW;
+			nvgArc(vg, e.side < 0 ? l : r, cy, rad, e.side * -0.5f * pi + pi, e.side * -0.5f * pi, way);
 		};
 		std::sort(tabs.begin(), tabs.end(), [](const EdgeTab& p, const EdgeTab& q) { return p.yMm < q.yMm; });
 		// Round as nvgRoundedRect goes: down the left edge, along the foot,
@@ -584,6 +609,20 @@ inline void drawOutBlock(NVGcontext* vg, float yMm, float hMm, std::vector<EdgeT
 	}
 	nvgFillColor(vg, BLOCK_INK);
 	nvgFill(vg);
+	// A pie's bite on a top corner, the round of the lip touching the
+	// block's top: laid over the block as a disc of the plate, painted with
+	// the plate's own gradient, so it is the plate's pixels, lone or bonded.
+	// Cut into the outline it left the block a horn pinched to nothing at the
+	// corner, the outline turning back on itself there, and the fill's
+	// antialiasing spiked at the turn, a pixel of the block above its top.
+	for (const EdgeTab& e : tabs)
+		if (PIE_NEGATIVE_SPACE && e.pie && e.meets < 0) {
+			const float cy = mm2px(e.yMm);
+			nvgBeginPath(vg);
+			nvgCircle(vg, e.side < 0 ? x : x + w, cy, cy - y);
+			nvgFillPaint(vg, plateGradient(vg, RACK_GRID_HEIGHT));
+			nvgFill(vg);
+		}
 }
 
 /** The lamp in an edge tab, drawn in the light layer: a small disc of `col`
@@ -592,8 +631,10 @@ not, a quarter of its colour, and brighter under the pointer (`hot`), as a
 button's word is, so it reads as a control; on a dark panel, out is a
 screen's black alone. */
 /** Whether a dragging lamp draws its value as an arc round its rim, from
-twelve o'clock clockwise, `fill` of the way round, in its colour (the slew's
-time, a full turn at `SLEW_HALO_FULL_MS`). Off, the lamp draws no arc. */
+twelve o'clock clockwise, `fill` of the way round (the slew's time, a full
+turn at `SLEW_HALO_FULL_MS`; a gate pie's share of the step), in its colour
+on a light panel's dark tab and on a dark panel's pale one in a screen's
+black, where a yellow arc could not be read. Off, the lamp draws no arc. */
 constexpr bool SLEW_HALO = true;
 const float SLEW_HALO_FULL_MS = 500.f;
 inline void paintEdgeLamp(NVGcontext* vg, float xPx, float yPx, float r, NVGcolor col, bool lit, bool hot,
@@ -602,7 +643,7 @@ inline void paintEdgeLamp(NVGcontext* vg, float xPx, float yPx, float r, NVGcolo
 		const float a0 = -0.5f * (float)M_PI;
 		nvgBeginPath(vg);
 		nvgArc(vg, xPx, yPx, 1.6f * r, a0, a0 + 2.f * (float)M_PI * std::min(fill, 1.f), NVG_CW);
-		nvgStrokeColor(vg, col);
+		nvgStrokeColor(vg, darkPanels() ? SCREEN_FACE : col);
 		nvgStrokeWidth(vg, 1.f);
 		nvgStroke(vg);
 	}
@@ -620,6 +661,45 @@ inline void paintEdgeLamp(NVGcontext* vg, float xPx, float yPx, float r, NVGcolo
 	nvgBeginPath(vg);
 	nvgCircle(vg, xPx, yPx, r);
 	nvgFillColor(vg, lit ? col : darkPanels() ? SCREEN_FACE : color::alpha(col, hot ? 0.5f : 0.25f));
+	nvgFill(vg);
+}
+
+/** A pie on a block's edge in negative space (`PIE_NEGATIVE_SPACE`): the
+panel has bitten a round of `ring` pixels out of the block's `side` edge
+(`drawOutBlock`, on a top corner a disc of the plate laid over it), and this
+fills it back in the block's own colour from the
+top round clockwise by `fill`, nought to one, a full one the block's round
+again; over it a disc of `r` in the block's colour, its centre, which never
+lights. Ground-coloured, so it is drawn in the plain layer and dims with the
+plate. Where the pie's edge runs inside the block it is drawn a little wider,
+held to the block's side by a scissor, so two antialiased edges laid on one
+line leave no hairline of the plate between them. */
+inline void paintEdgePie(NVGcontext* vg, float xPx, float yPx, float ring, float r, int side, float fill) {
+	nvgFillColor(vg, BLOCK_INK);
+	if (fill > 0.f) {
+		auto sector = [&](float rad) {
+			nvgBeginPath(vg);
+			if (fill >= 1.f)
+				nvgCircle(vg, xPx, yPx, rad);
+			else {
+				const float a0 = -0.5f * (float)M_PI;
+				nvgMoveTo(vg, xPx, yPx);
+				nvgArc(vg, xPx, yPx, rad, a0, a0 + 2.f * (float)M_PI * fill, NVG_CW);
+				nvgClosePath(vg);
+			}
+			nvgFill(vg);
+		};
+		sector(ring);
+		// The wider pass, a pixel in from the edge and no higher or lower
+		// than the bite, where all round it is the block.
+		const float wide = ring + 2.f;
+		nvgSave(vg);
+		nvgIntersectScissor(vg, side > 0 ? xPx - wide : xPx + 1.f, yPx - ring, wide - 1.f, 2.f * ring);
+		sector(wide);
+		nvgRestore(vg);
+	}
+	nvgBeginPath(vg);
+	nvgCircle(vg, xPx, yPx, r);
 	nvgFill(vg);
 }
 
@@ -1665,6 +1745,7 @@ struct HintLine {
 	so the run starts from what was standing and nothing jumps (centred on
 	the pieces that fit, it would leap left as it began). */
 	static constexpr float DWELL = 2.f, PACE = 12.f, HOLD = 1.f;
+	float size = SIZE; // its letters' size, the hints' own unless a line says louder
 	std::string text;
 	int pieces = 0;   // how many of the hint's leading pieces it holds
 	float x = 0.f;    // the left of its ink
@@ -1705,7 +1786,7 @@ struct HintLine {
 			return;
 		nvgSave(vg);
 		nvgFontFaceId(vg, font->handle);
-		nvgFontSize(vg, SIZE);
+		nvgFontSize(vg, size);
 		nvgTextLetterSpacing(vg, 0.f);
 		size_t at = 0;
 		bool fits = true;
@@ -1753,7 +1834,7 @@ struct HintLine {
 		nvgFillPaint(vg, ground);
 		nvgFill(vg);
 		nvgFontFaceId(vg, font->handle);
-		nvgFontSize(vg, SIZE);
+		nvgFontSize(vg, size);
 		nvgTextLetterSpacing(vg, 0.f);
 		nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_BASELINE);
 		nvgFillColor(vg, ink);

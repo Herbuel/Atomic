@@ -178,10 +178,10 @@ inline void makeWrites(Member* m) {
 		performance = StepKey();
 	{
 		bool performed = false;
-		const char* name = m->takeWrites(writes, &performed);
+		int follows = -1;
+		const char* name = m->takeWrites(writes, &performed, &follows);
 		if (!name)
 			return;
-		const int follows = m->writesFollow.exchange(-1, std::memory_order_relaxed);
 		history::ComplexAction* all = new history::ComplexAction;
 		all->name = name;
 		for (const Member::ParamWrite& w : writes) {

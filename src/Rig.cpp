@@ -2448,7 +2448,7 @@ void SceneDrag::onDragStart(const DragStartEvent& e) {
 	from = at = rig->shownForUi();
 	dragAccum = 0.f;
 	moved = false;
-	strokeBegins();
+	strokeBegins(!wheeling);
 	strokeMolecule.clear();
 	before.clear();
 	for (Module* m : owner->moleculeModules()) {
@@ -2459,7 +2459,8 @@ void SceneDrag::onDragStart(const DragStartEvent& e) {
 			vs[i] = sceneValue(m, rm, i);
 		before.push_back(vs);
 	}
-	if (settings::knobMode <= settings::KNOB_MODE_LINEAR)
+	// A wheel's stroke has no cursor to hold (`VerticalDragParam::onDragStart`).
+	if (!wheeling && pointerLocks())
 		APP->window->cursorLock();
 }
 
@@ -2489,7 +2490,7 @@ void SceneDrag::onDragEnd(const DragEndEvent& e) {
 	if (!dragging || e.button != GLFW_MOUSE_BUTTON_LEFT)
 		return;
 	dragging = false;
-	if (settings::knobMode <= settings::KNOB_MODE_LINEAR)
+	if (!wheeling && pointerLocks())
 		APP->window->cursorUnlock();
 	Rig* rig = owner->rig;
 	// The stroke one step of undo, from the params, the scene settings and

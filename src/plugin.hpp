@@ -203,9 +203,18 @@ struct JackGlow {
 		glowJacks = n;
 		glowRest = GLOW_BUSY;
 	}
+	/** Whether a light whose jacks nobody wrote on frame `f` has anything
+	to do there: only on the look and the sample after it, or on every
+	sample under the check. On any other such sample `tickJacks` would do
+	nothing at all, so a host stepping many lights asks this once a sample
+	and passes those lights by. */
+	static bool looksUnwritten(int64_t f) {
+		return (f & (JACK_LOOK - 1)) <= 1 || glowChecked;
+	}
 	/** Once a sample, after the jacks are written: every sample seen, the
 	light worked out on the look. `written` is whether anything wrote my
-	jacks on this sample, true where nobody can say.
+	jacks on this sample, true where nobody can say. A sample left out is
+	one `looksUnwritten` says an unwritten light does nothing on.
 
 	The peaks are cleared by a look and filled from the sample after it, so
 	that sample is seen whoever wrote, and the look's own, where a width may

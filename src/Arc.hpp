@@ -123,24 +123,44 @@ inline double bendShape(double s, double x) {
 	return (x - std::sin(q * x) / std::sin(q)) / -s;
 }
 
+/** The flat-ended arc's slack form (`flatStep` under a negative tension),
+1/2 + (sin(q v) - h v) / across with v = x - 1/2: its constants hang on the
+tension alone, a square root and three trigonometric calls, so a CRV whose
+tension stands keeps them (`KeptFlat`) and pays only the sine at each place. */
+struct FlatSine {
+	double q = 0.0, h = 0.0, across = 0.0;
+};
+inline FlatSine flatSineOf(double s) {
+	FlatSine f;
+	f.q = std::sqrt(-s);
+	f.h = f.q * std::cos(0.5 * f.q);
+	f.across = 2.0 * std::sin(0.5 * f.q) - f.h;
+	return f;
+}
+inline double flatSineAt(const FlatSine& f, double x) {
+	const double v = x - 0.5;
+	return 0.5 + (std::sin(f.q * v) - f.h * v) / f.across;
+}
+/** A FlatSine kept for the last tension asked (`Again`). */
+using KeptFlat = Again<double, FlatSine>;
+
 /** The flat-ended arc of signed tension `s`, nought to one over nought to
 one, in closed form: odd about its middle, 1/2 + a v + b sin(q v) with
 v = x - 1/2 (sinh for a tension), its two weights fixed by reaching one half
 flat at v = 1/2. At `q` pi it is the half cosine (1 - cos(pi x)) / 2, where
 the run's system (`splineBends`) is singular; the straight line as the
 tension grows without end; near nought the cubic's smoothstep through the
-bends, as `bendWeights` takes it there. */
-inline double flatStep(double s, double x) {
+bends, as `bendWeights` takes it there. `kept`, where given, holds the
+slack form's constants from the last time (`KeptFlat`). */
+inline double flatStep(double s, double x, KeptFlat* kept = nullptr) {
 	if (std::fabs(s) < 1e-6) {
 		double A, B;
 		bendWeights(s, A, B);
 		return x + 6.0 / (B - A) * (bendShape(s, 1.0 - x) - bendShape(s, x));
 	}
+	if (s < 0.0)
+		return flatSineAt(kept ? kept->of(s, flatSineOf) : flatSineOf(s), x);
 	const double v = x - 0.5;
-	if (s < 0.0) {
-		const double q = std::sqrt(-s), h = q * std::cos(0.5 * q);
-		return 0.5 + (std::sin(q * v) - h * v) / (2.0 * std::sin(0.5 * q) - h);
-	}
 	// Over cosh(p / 2), in exponentials that never overflow however tight.
 	const double p = std::sqrt(s);
 	const double S = (std::exp(p * (v - 0.5)) - std::exp(-p * (v + 0.5))) / (1.0 + std::exp(-p));
@@ -327,14 +347,23 @@ inline float hermiteAt(float a, float b, float m0, float m1, float x) {
 	const float x2 = x * x, x3 = x2 * x;
 	return a + (b - a) * (3.f * x2 - 2.f * x3) + m0 * (x3 - 2.f * x2 + x) + m1 * (x3 - x2);
 }
-inline float arcAt(const Arc& s, float x) {
-	x = clamp(x, 0.f, 1.f);
+/** `x` held to nought and one by two compares: `clamp`'s fmin and fmax keep
+IEEE's NaN rules, which cost more than that on a PC without fast maths. A NaN
+comes out as one, as it does from `clamp`. */
+inline float withinArc(float x) {
+	const float below = x < 1.f ? x : 1.f;
+	return below > 0.f ? below : 0.f;
+}
+/** The arc `s` at `x`, nought to one along it. `kept`, where given, is the
+asker's own slack constants (`flatStep`), for an arc asked again and again. */
+inline float arcAt(const Arc& s, float x, KeptFlat* kept = nullptr) {
+	x = withinArc(x);
 	if (!s.spline)
 		return s.a + (s.b - s.a) * bendAt(s.k, arcQuickFirst(s), x);
 	if (s.c <= TAUT)
 		return s.a + (s.b - s.a) * x;
 	if (s.flat) {
-		const double f = (double)s.a + ((double)s.b - (double)s.a) * flatStep(s.ten, x);
+		const double f = (double)s.a + ((double)s.b - (double)s.a) * flatStep(s.ten, x, kept);
 		if (s.took0 == 0.f && s.took1 == 0.f)
 			return (float)f;
 		return (float)(f + (double)s.took0 * leaveStep(s.ten, x) - (double)s.took1 * leaveStep(s.ten, 1.0 - x));

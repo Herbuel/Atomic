@@ -338,7 +338,9 @@ struct Mix : Gatherer<Mix, ROWS, ROWS + 1> {
 			// A grey row, a fed CV taken off its channel, says so, as a
 			// Poly's does (`GATHER_GREY_ROW`).
 			const std::string lesson = std::string(muteHolds(c) ? MIX_MUTED_LESSON : MIX_CHANNEL_LESSON) +
-			                           (!fromJack && relaxed(rgbNow[c]) == REPLACED_RGB ? std::string(" ") + GATHER_GREY_ROW : std::string());
+			                           (!fromJack && relaxed(rgbNow[c]) == REPLACED_RGB ? std::string(" ") + GATHER_GREY_ROW
+			                            : *rowDoing(c)                                  ? std::string(" ") + rowDoing(c)
+			                                                                            : std::string());
 			retipParam(this, levelId(c), {rowFrom(c, cables, fromJack, kinds).c_str(), lesson.c_str(), channelGestures(muted(c), soloed(c))});
 		}
 		retipParam(this, SUM_PARAM, {"Master", muted(ROWS) ? MIX_MUTED_LESSON : MIX_MASTER_LESSON, masterGestures(muted(ROWS), rows > 0)});
@@ -369,6 +371,10 @@ struct Mix : Gatherer<Mix, ROWS, ROWS + 1> {
 		return 1;
 	}
 	void evaluate(const ProcessArgs& args) override {
+		// Nothing of the lean coast outlives an evaluation, so a look finds
+		// me as a Mix that never coasted stands.
+		leanOn = false;
+		leanLast = -1;
 		readSources();
 		const bool solo = soloing(srcN);
 		float s = 0.f;
@@ -378,6 +384,50 @@ struct Mix : Gatherer<Mix, ROWS, ROWS + 1> {
 		outputs[MIX_OUTPUT].setChannels(1);
 		outputs[MIX_OUTPUT].setVoltage(sum);
 		markRead();
+	}
+	/** The coast, while my rig predicts (`Host::predict`): my evaluation
+	itself, which reads my sources' jacks as they stand after their own
+	coasts, writes nothing into another node and hands rightward only my
+	jack, so it plays what the wake would have; the host's compare and
+	publish are left to the look that ends the run, as every coast's are.
+	Not with a cable in IN, which nobody coasts. */
+	bool coastReady(const ProcessArgs& args) override {
+		return predictNow && !inputs[IN_INPUT].isConnected();
+	}
+	void coast(const ProcessArgs& args) override {
+		if (leanOn && args.frame == leanLast + 1 && lean()) {
+			leanLast = args.frame;
+			return;
+		}
+		evaluate(args);
+		leanOn = !fromJack && !stacked && dropped == 0 && srcN == (int)chain.size();
+		leanLast = args.frame;
+	}
+	/** The coast after a coast, where every source gave me one channel:
+	my evaluation's sum, row by row in its order at the levels it plays
+	(`levelPlayed`, asked every sample, so a level moved is heard on its
+	sample as it is there), and the bars shown it (`seeLevels`), with what
+	the first coast left standing of the rest: where each row came from,
+	its colour, the header, none of which a coast can move, since a source
+	arriving, leaving or changing kind is a parse and a parse is a touch
+	(`Host::predict`). False, and the evaluation whole, where a source no
+	longer gives one channel. */
+	bool leanOn = false;
+	int64_t leanLast = -1;
+	bool lean() {
+		const bool solo = soloing(srcN);
+		float s = 0.f;
+		for (int c = 0; c < srcN; c++) {
+			float v[PORT_MAX_CHANNELS];
+			if (chain[c]->channelsOut(v) != 1)
+				return false;
+			srcV[c] = v[0];
+			s += srcV[c] * levelPlayed(c, solo);
+		}
+		sum = sane(s * levelPlayed(ROWS, solo));
+		outputs[MIX_OUTPUT].setVoltage(sum);
+		seeLevels();
+		return true;
 	}
 	/** The bars are a Poly's peak meter, and the sum's bar is the last. */
 	float meterLevel(int c, int k) { return c == ROWS ? sum : c < k ? srcV[c] : 0.f; }

@@ -240,6 +240,11 @@ struct Walk {
 	// (`Writer::stopAt`). `NO_STOP` for none.
 	static constexpr int64_t NO_STOP = INT64_MAX;
 	int64_t stop = NO_STOP;
+	// Spent, the walk stands still, but the ramp's anchor goes on following
+	// the pulses it no longer lands (`pulse`, `periodAt`), so a hard sync
+	// knows how far through its journey the grid is and starts the pass
+	// again on it (`Writer::restart`). Nothing else reads the anchor while
+	// the walk is frozen.
 	bool spent = false;
 
 	/** A spent walk let go of, ONCE left: as a step picked in HALT, the next
@@ -278,11 +283,21 @@ struct Walk {
 	double rawProgress(int64_t frame) const {
 		if (pulseFrame < 0)
 			return 0.0;
-		double p = frozen                ? frozenProgress
-		           : frame < anchorFrame ? beforeProgress
-		           : period > 0.0        ? anchorProgress + (double)(frame - anchorFrame) * length() / (den * period)
-		                                 : anchorProgress;
-		return std::min(p, endBelow());
+		return std::min(frozen ? frozenProgress : ramp(frame), endBelow());
+	}
+	/** Where the ramp's anchor puts the journey at `frame`, frozen or not,
+	uncapped. */
+	double ramp(int64_t frame) const {
+		return frame < anchorFrame ? beforeProgress
+		       : period > 0.0      ? anchorProgress + (double)(frame - anchorFrame) * length() / (den * period)
+		                           : anchorProgress;
+	}
+	/** Spent, a pulse the walk no longer lands still moves the anchor, as a
+	landing would, to the journey it begins (`spent`). */
+	void followPulse(int64_t frame) {
+		anchorFrame = frame;
+		anchorProgress = period > 0.0 ? lead * length() / (den * period) : 0.0;
+		beforeProgress = 0.0;
 	}
 
 	/** The most wholes the ramp may cross from `whole`: the journey's last
@@ -321,8 +336,9 @@ struct Walk {
 			period = samples;
 			return;
 		}
-		beforeProgress = rawProgress(frame - 1);
-		anchorProgress = rawProgress(frame); // armed, the interrupted journey's, which plays on
+		// Armed, the interrupted journey's, which plays on; spent, the grid's.
+		beforeProgress = spent ? ramp(frame - 1) : rawProgress(frame - 1);
+		anchorProgress = spent ? ramp(frame) : rawProgress(frame);
 		anchorFrame = frame;
 		period = samples > 0.0 ? samples : 0.0;
 	}
@@ -601,6 +617,8 @@ struct Writer : Walk {
 	void pulse(int64_t frame, int64_t n = 1) {
 		if (n <= 0 || halted)
 			return;
+		if (spent)
+			followPulse(frame);
 		if (frame == openFrame) {
 			openPulses += n;
 			redecide(frame);
@@ -677,12 +695,19 @@ struct Writer : Walk {
 	journey, its time and the pulses' grid kept, and the walk stands behind
 	the writer by how far through that step it was (`lag`), so the next
 	pulse lands the journey as ever and the walk carries on a step's
-	fraction behind the grid until the next reset moves it again. Where the
-	walk is on no journey that moves, armed, spent, halted, never landed or
+	fraction behind the grid until the next reset moves it again. A ONCE
+	pass spent starts again the same way, its anchor having followed the
+	grid (`spent`), so an envelope is struck the moment it is asked. Where
+	the walk is on no journey that moves, armed, halted, never landed or
 	under a stopped Clock (no period), there is no grid to move it on, and
 	the reset arms as every other does (`reset`): the next pulse sounds step
 	one. */
 	void restart(int64_t frame) {
+		if (spent && !halted && period > 0.0) {
+			spent = frozen = false;
+			frozenProgress = 0.0;
+			whole = sub = 0;
+		}
 		if (armed || frozen || pulseFrame < 0 || !(period > 0.0))
 			return reset(frame);
 		const double a = at(frame).along;
@@ -787,7 +812,10 @@ struct Writer : Walk {
 		}
 	};
 	CrossMemo memoNow() const {
-		return {armed, frozen, num, den, owed, pulseFrame, anchorFrame, sub, whole, stop, period, anchorProgress, frozenProgress};
+		// Frozen, the ramp is no event whatever its anchor (`crossingAfter`),
+		// and a spent walk's anchor follows every pulse (`spent`).
+		return {armed, frozen, num, den, owed, pulseFrame, frozen ? 0 : anchorFrame, sub, whole, stop, period,
+		        frozen ? 0.0 : anchorProgress, frozenProgress};
 	}
 	/** `nextEvent` where the caller knows nothing the ramp is worked out
 	from has moved since it last asked (a Seq's fine wake, `Seq::fineAgain`):
@@ -860,6 +888,14 @@ struct Writer : Walk {
 		return l;
 	}
 
+	/** The along `at` gives at `frame`, the walk `k` wholes on from where
+	it stands and not armed: its arithmetic alone, for Eco's voice
+	(`Seq::voice`), which knows the step and wants nothing else. */
+	__attribute__((always_inline)) double alongAt(int64_t frame, int64_t k) const {
+		const double p = progress(frame);
+		const double a = ((double)sub + p * den) / den - (double)k;
+		return std::min(std::max(a, 0.0), BELOW_ONE);
+	}
 	/** What the readers see at `frame`. */
 	Seen at(int64_t frame) const {
 		Seen s;

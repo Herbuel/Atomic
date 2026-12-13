@@ -53,10 +53,10 @@ crv-joined | The same four CRVs with every point joined round the block: a zigza
 
 <section id="envelope"><h2>An envelope</h2>
 <p>An envelope is a block drawn as its stages and stepped by a SEQ in <a href="seq.html#envelopes">ONCE</a>, which plays one cycle and holds the last end. An ATN at x0.50 with an offset of +5 V gives it a <a href="#range">range</a> of 0 to 10 V. It is a one-shot, so every stage, the sustain included, lasts a set number of ticks rather than as long as a gate is held.</p>
-[[pic crv-envelope | A TRG standing apart, its OUT cabled into the CLK's RESET, then the CLK, an ATN at gain 0.50 and offset 5 V, four CRVs drawn as an envelope, and a SEQ in ONCE | Attack, decay, sustain and release, a CRV each, fired by a TRG as a <a href="trg.html#button">reset button</a>.]]
-<p>A trigger into the CLK's <a href="clk.html#reset">RESET</a> starts the cycle on the trigger itself, with no wait for the next tick, and a trigger during the cycle starts it again from the first start.</p>
+[[pic crv-envelope | A TRG standing apart, its OUT cabled into the CLK's R.ALL, then the CLK, an ATN at gain 0.50 and offset 5 V, four CRVs drawn as an envelope, and a SEQ in ONCE | Attack, decay, sustain and release, a CRV each, fired by a TRG as a <a href="trg.html#button">reset button</a>.]]
+<p>A trigger into the CLK's <a href="clk.html#reset">R.ALL</a> starts the cycle on the trigger itself, with no wait for the next tick, and a trigger during the cycle starts it again from the first start.</p>
 <p>Each stage in the picture is one CRV, so each lasts one tick, which on a new CLK, at 120 BPM and x4, is 125 ms; the whole envelope lasts half a second. A stage drawn across more CRVs lasts longer, and a slower CLK stretches all of them.</p>
-<p>The CLK's RESET also restarts every SEQ that CLK drives, so in a bigger <a href="bonding.html#rig">rig</a> give the envelope a <a href="clk.html#bonded">CLK of its own</a>.</p>
+<p>The CLK's R.ALL also restarts every SEQ that CLK drives, so in a bigger <a href="bonding.html#rig">rig</a> give the envelope a <a href="clk.html#bonded">CLK of its own</a>.</p>
 </section>
 
 <section id="in"><h2>A point set by a voltage</h2>

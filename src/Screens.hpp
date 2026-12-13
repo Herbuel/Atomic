@@ -392,6 +392,8 @@ struct RateScreen : ScreenParam {
 		if (e.button == GLFW_MOUSE_BUTTON_LEFT) {
 			freeAtPress = modeFree();
 			pxPerUnit = onPie ? PX_PER_PIE : PX_PER_RUNG;
+			strokeGain = onPie ? PIE_STROKE_GAIN : 1.f;
+			gainOff = onPie ? &G_RATE_OCTAVES : nullptr; // shift on the pie, plain speed
 		}
 		ScreenParam::onDragStart(e);
 	}

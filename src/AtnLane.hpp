@@ -207,6 +207,11 @@ struct AtnLane : LevelParam {
 	int heldStroke = -1, heldHand = -1;
 	bool heldRelative = false;
 	float heldY = 0.f, heldValue = 0.f, heldSemis = 0.f;
+	// The stroke pressed on this lane, rather than one swept onto it, and
+	// how far from its handle's middle a press in notes took the handle
+	// (`grabOf`).
+	int pressedStroke = -1;
+	float grabDy = 0.f;
 	// A gain stroke begun at either end of the fader, or already past it,
 	// may boost: carried past the end it began at, it is not stopped there.
 	// Begun inside, it is capped at the ends as ever.
@@ -215,6 +220,7 @@ struct AtnLane : LevelParam {
 	void onButton(const ButtonEvent& e) override {
 		if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
 			strokeNo()++;
+			pressedStroke = strokeNo();
 			engine::ParamQuantity* pq = getParamQuantity();
 			if (!offsetLane && pq && !notesSpan() && std::fabs(pq->getValue()) >= CV_VOLTS) {
 				boostStroke = strokeNo();
@@ -245,10 +251,26 @@ struct AtnLane : LevelParam {
 	the pointer is, or where the stroke has moved the handle to. `now` is the
 	handle's own travel. */
 	float strokeTravel(float y, float now, int h) {
+		const bool fresh = heldStroke != strokeNo();
 		takeHold(y, now, h);
+		if (fresh)
+			grabDy = pressedStroke == strokeNo() && inNotes() ? grabOf(y) : 0.f;
 		if (!heldRelative || inNotes())
-			return travelAt(y);
+			return travelAt(y - grabDy);
 		return heldTravel(y, h, 1.f);
+	}
+	/** In notes the glass is a volt the octave, a semitone a pixel or so,
+	and the handle eight semitones tall, so a press on the handle that
+	placed it at the pointer moved it by whatever part of it the hand found,
+	and a stroke up from 11 went to 14 rather than 12. A press on the handle
+	takes it where it stands, the stroke keeping the pointer's distance from
+	its middle; a press anywhere else places it at the pointer. In volts the
+	press places it wherever it lands. */
+	float grabOf(float y) {
+		const float at = offsetLane ? yOf(knobOffVolts()) : gainY(knobGainVolts());
+		const float hh = handleH();
+		const float top = clamp(at - hh / 2.f, bevel(), box.size.y - bevel() - hh);
+		return y >= top && y <= top + hh ? y - at : 0.f;
 	}
 	/** The travel by how far the pointer has moved since the hold was
 	taken, at the hand's pace, held to `limit` either side of nought. Past
@@ -368,12 +390,13 @@ struct AtnLane : LevelParam {
 				// the pattern actually has and a snapped sequence stays
 				// snapped. In front of a Qnt, its pattern, which its window
 				// lands the bar on.
+				// The count is taken from the hand's pitch by the snap itself
+				// (`shiftNearest`), never rounded to a semitone first.
 				const Scale scale = r ? r->spanScale() : Scale();
 				const int reach = OfsCore::SEMI_REACH;
-				int semis = h == HAND_COARSE ? 12 * wholeOf(a * (float)(reach / 12))
-				                             : wholeOf(a * (float)reach);
-				if (h != HAND_COARSE && scale.any())
-					semis = shiftOnScale(semis, scale);
+				const int semis = h == HAND_COARSE ? 12 * wholeOf(a * (float)(reach / 12))
+				                  : scale.any()    ? shiftNearest(a * (float)reach, scale)
+				                                   : wholeOf(a * (float)reach);
 				a = (float)semis / (float)reach;
 			}
 			else if (h == HAND_COARSE) {
@@ -386,14 +409,15 @@ struct AtnLane : LevelParam {
 		else if (notesSpan() && uni()) {
 			// UNI over a keyboard: x is the top note, a height on the glass's
 			// own scale as the offset's handle is, a count of semitones from
-			// C4 taken once from the travel, a plain stroke landing on a note
-			// of the pattern, shift on a C.
+			// C4 taken once from the travel, a plain stroke landing on the
+			// note of the pattern nearest the hand (`nearestInScale`, never
+			// rounded to a semitone first), shift on a C.
 			const float k = scaleVolts();
 			const float volts = strokeTravel(y, pq->getValue() / k, h) * k;
 			const Scale scale = spanScale();
-			int semis = h == HAND_COARSE ? 12 * wholeOf(volts) : wholeOf(volts * 12.f);
-			if (h != HAND_COARSE && scale.any() && !scale.spread)
-				semis = snapToScale(semis, scale);
+			const int semis = h == HAND_COARSE                ? 12 * wholeOf(volts)
+			                  : scale.any() && !scale.spread ? nearestInScale(volts * 12.f, scale)
+			                                                 : wholeOf(volts * 12.f);
 			pq->setValue(clamp((float)semis / 12.f, -CV_VOLTS, CV_VOLTS));
 		}
 		else if (notesSpan())
@@ -541,6 +565,8 @@ struct AtnLane : LevelParam {
 	around the screen, while the lane's own jack drives something past the
 	Atn (`reachesNothing`). The operator is on
 	the plate under the glass. */
+	/** The handle's height, the one a press on it is found by (`grabOf`). */
+	static float handleH() { return mm2px(3.6f); }
 	/** Where a handle standing at this height is drawn: the whole lane's
 	width but a hair, and never past the working face inside the bevel, so
 	a gain wide open stands its handle on the face's edge rather than over
@@ -553,7 +579,7 @@ struct AtnLane : LevelParam {
 	said 0.47). */
 	Rect handleRect(NVGcontext* vg, float at) {
 		const float w = box.size.x, h = box.size.y;
-		const float hw = w - mm2px(0.5f), hh = mm2px(3.6f);
+		const float hw = w - mm2px(0.5f), hh = handleH();
 		const float top = clamp(snapY(vg, at - hh / 2.f), bevel(), std::floor(h - bevel() - hh));
 		return Rect(Vec((w - hw) / 2.f, top), Vec(hw, hh));
 	}

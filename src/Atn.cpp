@@ -299,6 +299,13 @@ void GainQuantity::setDisplayValueString(std::string s) {
 			const size_t to = string::lowercase(t).rfind("to ");
 			float volts;
 			if (readNoteName(string::trim(to == std::string::npos ? t : t.substr(to + 3)), volts)) {
+				// The field names the notes as they sound, moved by a
+				// keyboard's transpose, in semitones or by degrees
+				// (`Atn::uniEnds`), so the note typed is taken back onto the
+				// keys as set the same two ways.
+				const Scale sc = atn->spanScale();
+				if (sc.any() && !sc.spread)
+					volts = (float)(degreeMoved(sc, wholeOf(volts * 12.f), true) - sc.base) / 12.f;
 				setValue(clamp(volts, -CV_VOLTS, CV_VOLTS));
 				return;
 			}
@@ -375,9 +382,9 @@ std::string GainQuantity::getDisplayValueString() {
 	return "x" + decimals(atn->gainInForce() / CV_VOLTS, 2, 3);
 }
 
-/** The clamp's diode, level with OUT on the block's right edge, its tab
-reaching the block's top at the corner. */
-const EdgeTab ATN_CLAMP_TAB = {FOOT_CAP_Y, 1, -1};
+/** The clamp's diode, on the block's top right corner (`cornerTab`), level
+with the OUT caption. */
+const EdgeTab ATN_CLAMP_TAB = cornerTab(BLOCK_Y, 1);
 
 /** The variants in the order the arrows walk them and the word the title
 says for each as it comes: BI and UNI, and ATN the module's own name. */
@@ -400,7 +407,7 @@ struct AtnPanel : Panel {
 		drawTimesMark(args.vg, mm2px(CX), mm2px(capAbove(ATN_GAIN_Y)), mm2px(ATN_MARK_R), INK);
 		drawPlusMark(args.vg, mm2px(CX), mm2px(capAbove(ATN_OFS_Y)), mm2px(ATN_MARK_R), INK);
 		drawCaption(args.vg, CX, IN_CAP_Y, outs.inWord(), INK);
-		drawOutBlock(args.vg, BLOCK_Y, BLOCK_H, {ATN_CLAMP_TAB});
+		drawOutBlock(args.vg, BLOCK_Y, BLOCK_H, outs.tabs({ATN_CLAMP_TAB}));
 		drawCaption(args.vg, CX, FOOT_CAP_Y, outs.word(), PALE);
 	}
 };
@@ -786,6 +793,9 @@ struct AtnWidget : MemberWidget {
 		addInput(createInputCentered<InPort>(mm2px(Vec(CX, ATN_OFS_Y)), module, Atn::OFS_CV_INPUT));
 		addInput(createInputCentered<InPort>(mm2px(Vec(CX, IN_Y)), module, Atn::IN_INPUT));
 		addOutput(createOutputCentered<OutPort>(mm2px(Vec(CX, FOOT_Y)), module, Atn::CV_OUTPUT));
+		// The gate pie on the block's top left corner, the right one being
+		// the clamp's.
+		plate->outs.pieSide = -1;
 		plate->outs.add(this, module, Vec(CX, FOOT_Y), Vec(CX, IN_Y), "ATN");
 		// The clamp, a diode on the block's right edge level with the OUT
 		// caption, the very place a Seq's slew stands (`seqCapY(6)`), its tab

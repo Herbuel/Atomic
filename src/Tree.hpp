@@ -269,6 +269,20 @@ struct Node {
 	// See `markRamp` and `fineWake`.
 	bool whole = true, own = true;
 	bool always = false; // at every wake whatever the gate says: see atEveryWake()
+	// Found by no search but its own: a playhead a cable's channel adds to
+	// a Seq (`Seq::owner`), which the rest of the rig never sees.
+	bool hidden = false;
+	/** Room for every edge a node can have in a rig of `n` nodes, each to
+	another node once, made and kept, so a parse of a rig no longer allocates
+	nothing: by the parse, and by a host for a node it may bring in later. */
+	void roomFor(size_t n) {
+		parents.reserve(n);
+		claimers.reserve(n);
+		also.reserve(n);
+		reached.reserve(n);
+		laneOnly.reserve(n);
+		slots.reserve(declarations().size());
+	}
 	bool touch = false;  // a node at every wake can reach it, so its reads are cleared: see build()
 	bool ranNow = false; // it evaluated in the wake being run
 	// A wake reached me and its publish was left to a later one (`evaluate`,
@@ -305,6 +319,11 @@ struct Node {
 	// marked me (`rampsApart`). Set by the host as it runs me, so a reader
 	// can tell that nothing but its own ramp can have moved since it last ran.
 	bool fineWake = false;
+	// And whether nothing marked me at all: I run only because a node that
+	// writes behind it runs at every wake (`always`), so nothing I read has
+	// moved since I last ran and only my own time can have. Set beside
+	// `fineWake`; a held stair asks it (Eco's control rate, Seq.cpp).
+	bool unmarked = false;
 	std::vector<Node*> reached; // an at-every-wake node's reach, itself among it, as `fineGroup` found it
 	void setFine(bool f) { fine = f; }
 
@@ -332,6 +351,48 @@ struct Node {
 	/** The host's second pass: read the children through their faces,
 	publish, write leftward where the rules allow. */
 	virtual void evaluate(const Module::ProcessArgs& args) {}
+	/** The coast. A wake asked for the fraction alone whose publish is left
+	to a later one (`evaluate`, a late wake) hands no screen anything, and
+	nothing but the frame has moved since its nodes last evaluated: so a
+	node that can play its jack from what that evaluation left, reading
+	nothing, writing no word into another node and handing nothing
+	rightward, says so here, moving nothing an evaluation reads, and `coast`
+	then plays it. Where every node such a wake would run can, the wake is
+	those coasts and no pass at all, no clear, no compare and no publish;
+	where one cannot, it is the wake it always was. What a coast leaves is
+	what an evaluation on that sample would have left the next sample's
+	jack; what a screen reads stands as the last evaluation left it until
+	the next, which is the one whose publish is made. A node that coasts
+	asks for the next sample too, so a run of wakes never ends on one. A
+	wake that asked and was told no says so to its host (`coastHeld`), and
+	is not asked again until an evaluation the screens are handed has left
+	something new to coast on: a rig that cannot coast pays one asking a
+	control period, not one a sample. */
+	virtual bool coastReady(const Module::ProcessArgs& args) { return false; }
+	virtual void coast(const Module::ProcessArgs& args) {}
+	/** A rest, Eco's resting writers (`ECO_REST`, `Seq::rests`): a node at
+	every wake that a whole wake marked nothing of, and whose own evaluation
+	would hand nothing new to anyone, may sit the wake out, writing again
+	only what the first pass cleared of its writes. Asked in place of its
+	evaluation, only of a node whose last evaluation said it may
+	(`mayRest`), so a rig with none asks nobody; true where it rested, and
+	then the wake runs nothing of it and wakes none of its readers. */
+	bool mayRest = false;
+	virtual bool rests(const Module::ProcessArgs& args) { return false; }
+	/** Whether any node reads me, and no more than whether: a node whose
+	coast moves what it hands rightward may coast only with nobody there to
+	be handed it, since a reader is told by an evaluation alone. */
+	bool isRead() const { return !parents.empty(); }
+	/** Whether every node reading me runs in the wake being asked, and no
+	more than whether: then a reader coasting with me reads my jack after my
+	coast, as it would after my evaluation, and none sits the wake out on
+	what I last published (`Seq::coastReady`, under Eco's prediction). */
+	bool readersRun() const {
+		for (const Node* p : parents)
+			if (!p->dirty && !(p->always && p->fineRun))
+				return false;
+		return true;
+	}
 	/** The host's third pass: hand the screens what this wake made of them,
 	all at once. Nothing a screen reads may be cleared in the first pass and
 	written in the second, because a frame drawn between the two sees the
@@ -406,6 +467,15 @@ struct Node {
 	forgets it leaves a screen a wake stale or lit after its playhead has
 	gone, which the quiet check (`checkQuiet`) catches. */
 	void written() { holds = moved = whole = worked = true; }
+	/** Whether I read nothing of `child` but the lane it hands on, the
+	window the next of its lane borrows: a CRV that is not the last of its
+	block, of the CRVs to its left, whose arcs are the last's to say. Asked
+	once, over the finished parse. Such a reader is not woken by a child
+	whose lane stood still (`laneStill`), whatever else of it moved. */
+	virtual bool readsLaneOnly(const Node* child) const { return false; }
+	// Said by a node that has such readers as it answers the gate: what it
+	// hands rightward moved, and its lane is not what did.
+	bool laneStill = false;
 	/** The size of the whole object, for the quiet check that a clear or a
 	publish the host leaves out would have changed nothing: written by
 	MEMBER_FOOTPRINT, which ROW_MANIFEST and every member says, nought for a
@@ -477,6 +547,11 @@ private:
 	uint32_t heard = 0;
 	uint32_t wouldHeard = 0; // see `wouldHear`
 	std::vector<Node*> parents;  // nodes whose slots hold this one, and those that `alsoReads` it
+	// Beside each parent, whether it reads nothing of me but the lane I hand
+	// on (`readsLaneOnly`), asked over the finished parse; and whether my last
+	// `published` left that lane as it stood, so what moved is no news to
+	// such a parent and the gate leaves it asleep.
+	std::vector<char> laneOnly;
 	std::vector<Node*> claimers; // those of them that claimed it, leftmost first
 	// The out-edges `alsoReads` drew, mine to my left: a node at every wake
 	// reaches them as it reaches its slots, so what it writes into them is
@@ -487,7 +562,8 @@ private:
 	its that relays it. */
 	static void hear(Node* to, uint32_t what);
 	friend void build(const std::vector<Node*>& rig);
-	friend bool evaluate(const std::vector<Node*>& rig, const Module::ProcessArgs& args, bool fineOnly, bool rampsApart, bool late);
+	friend bool evaluate(const std::vector<Node*>& rig, const Module::ProcessArgs& args, bool fineOnly, bool rampsApart, bool late,
+	                     bool* coastHeld);
 	friend std::string print(const std::vector<Node*>& rig);
 	friend void fineGroup(const std::vector<Node*>& rig, FineScratch& scratch);
 	friend struct Inspect; // a headless test's window on the edges, defined outside the plugin
@@ -512,7 +588,7 @@ node's own `evaluate`, so the answer is this rig's and rings no other, where
 a plugin-wide serial would make every rig in the patch rework its group for
 one Seq's glide, and a thread's own flag is a call to reach on Windows. */
 bool evaluate(const std::vector<Node*>& rig, const Module::ProcessArgs& args, bool fineOnly = false,
-              bool rampsApart = false, bool late = false);
+              bool rampsApart = false, bool late = false, bool* coastHeld = nullptr);
 /** A wake's third pass alone, for the wakes that were left without one: every
 node that owes the screens (`Node::owes`) publishes as it stands. Whether
 any did. */
@@ -534,6 +610,12 @@ extern thread_local long long runs;
 /** And the evaluations a whole wake told were for the fraction alone
 (`rampsApart`), a thread's own as they are. */
 extern thread_local long long ramps;
+/** And the nodes that coasted in place of an evaluation (`Node::coast`),
+counted among `runs` too. */
+extern thread_local long long coasts;
+/** And the wakes that asked whether they could coast and were told no, so
+ran their passes having paid for the asking. */
+extern thread_local long long refusals;
 #endif
 /** The check on the quiet nodes (the third pass of `evaluate`): the
 host clears and publishes every node it reaches, the quiet ones included,

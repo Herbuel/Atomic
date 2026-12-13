@@ -31,13 +31,9 @@ void build(const std::vector<Node*>& rig) {
 		n->parents.clear();
 		n->claimers.clear();
 		n->also.clear();
-		// Room for every edge a node can have, each to another node of the
-		// rig once, made here and kept, so a parse of a rig no longer than
-		// the last and the fine group after it allocate nothing.
-		n->parents.reserve(rig.size());
-		n->claimers.reserve(rig.size());
-		n->also.reserve(rig.size());
-		n->reached.reserve(rig.size());
+		// So a parse of a rig no longer than the most its host made room for
+		// (`Host::bond`) and the fine group after it allocate nothing.
+		n->roomFor(rig.capacity());
 		n->slots.assign(n->declarations().size(), Slot());
 		n->dirty = n->whole = n->own = true;
 		n->always = false;
@@ -50,8 +46,14 @@ void build(const std::vector<Node*>& rig) {
 		n->traits = n->announce();
 		const std::vector<SlotDecl>& decls = n->declarations();
 		size_t unfilled = decls.size();
-		for (int d = 1; unfilled > 0 && (int)i - d >= 0; d++) {
-			Node* c = rig[i - d];
+		// The distance counts the nodes a search can find, so a hidden one
+		// standing between is no step further.
+		int d = 0;
+		for (int j = (int)i - 1; unfilled > 0 && j >= 0; j--) {
+			Node* c = rig[j];
+			if (c->hidden)
+				continue;
+			d++;
 			for (size_t k = 0; k < decls.size(); k++) {
 				if (n->slots[k].filled() || n->slots[k].stopped)
 					continue;
@@ -154,6 +156,26 @@ void build(const std::vector<Node*>& rig) {
 		for (Node* c : n->also)
 			c->touch = true; // and so does everything it reads past its slots, a Poly's bundle
 	}
+	// And what a chained slot reaches, whoever holds it: the last CRV of a
+	// block writes every member's arc into it when the arc moves, at no wake
+	// but its own, so a member it wrote into is published with it though no
+	// node at every wake stands over the block. Nothing of that write is
+	// cleared, so its writer need be at no other wake to make it again.
+	for (Node* n : rig) {
+		const std::vector<SlotDecl>& decls = n->declarations();
+		for (size_t k = 0; k < decls.size() && k < n->slots.size(); k++)
+			if (decls[k].chain)
+				for (Node* m = n->slots[k].node; m; m = m->slots.size() > k ? m->slots[k].node : nullptr)
+					m->touch = true;
+	}
+	// Which of a node's readers read its lane alone, asked last, every edge
+	// drawn.
+	for (Node* c : rig) {
+		c->laneOnly.assign(c->parents.size(), 0);
+		c->laneStill = false;
+		for (size_t i = 0; i < c->parents.size(); i++)
+			c->laneOnly[i] = c->parents[i]->readsLaneOnly(c);
+	}
 }
 
 void Node::hear(Node* to, uint32_t what) {
@@ -175,6 +197,8 @@ bool gating = true;
 thread_local long long wakes = 0; // each engine thread its own count: two rigs' hosts may wake at once, and only the bench, on its one thread, reads them
 thread_local long long runs = 0;
 thread_local long long ramps = 0;
+thread_local long long coasts = 0;
+thread_local long long refusals = 0;
 #endif
 bool checkQuiet = false;
 long long quietBroken = 0;
@@ -352,7 +376,8 @@ published last, so the third does too; else a block of CRVs walked by a Seq
 that wakes every sample publishes every member every sample for the one the
 playhead stands on. Every write into another node says so through `written`,
 which is what keeps this exact rather than hopeful. */
-bool evaluate(const std::vector<Node*>& rig, const Module::ProcessArgs& args, bool fineOnly, bool rampsApart, bool late) {
+bool evaluate(const std::vector<Node*>& rig, const Module::ProcessArgs& args, bool fineOnly, bool rampsApart, bool late,
+              bool* coastHeld) {
 	// Counted here, in the wake's own locals, and told the thread's counters
 	// once at its end: a thread's own variable is a call to reach on Windows,
 	// and one a node was two of them for every node of every wake.
@@ -361,6 +386,39 @@ bool evaluate(const std::vector<Node*>& rig, const Module::ProcessArgs& args, bo
 	// On a wake for the fraction alone, what the fine group cannot reach
 	// keeps what its readers, sitting it out, wrote into it.
 	const bool all = !fineOnly || !gating;
+	// A late wake for the fraction alone, where every node it would run can
+	// coast, is those coasts (`Node::coastReady`).
+	if (!all && late && !(coastHeld && *coastHeld)) {
+		bool every = true;
+		for (Node* n : rig)
+			if ((n->dirty || (n->always && n->fineRun)) && !n->coastReady(args)) {
+				every = false;
+				break;
+			}
+		if (every) {
+			for (Node* n : rig) {
+				if (!n->dirty && !(n->always && n->fineRun))
+					continue;
+				n->dirty = n->whole = n->own = false;
+				n->worked = true;
+				const bool fine = n->fine;
+				n->coast(args);
+				fineMoved |= n->fine != fine;
+				ran++;
+			}
+#ifdef ATOMIC_DEV
+			wakes++;
+			runs += ran;
+			coasts += ran;
+#endif
+			return fineMoved;
+		}
+		if (coastHeld)
+			*coastHeld = true;
+#ifdef ATOMIC_DEV
+		refusals++;
+#endif
+	}
 	for (Node* n : rig) {
 		const bool mine = all || n->fineReach || !n->holds;
 		if (!gating || (mine && (n->dirty || (n->touch && n->holds)))) {
@@ -375,6 +433,12 @@ bool evaluate(const std::vector<Node*>& rig, const Module::ProcessArgs& args, bo
 	for (Node* n : rig) {
 		if (!n->dirty && !(n->always && (all || n->fineRun)) && gating)
 			continue;
+		if (n->mayRest && all && gating && !n->dirty && n->rests(args)) {
+			// A word written into it is taken as its evaluation would take
+			// it, so its next wake by its own ramp is no whole one.
+			n->whole = n->own = false;
+			continue;
+		}
 		if (!all && n->always && !n->fineRun)
 			// A lone writer outside the group, woken by something it reads:
 			// what it wrote last time is cleared now, as the first pass
@@ -391,6 +455,7 @@ bool evaluate(const std::vector<Node*>& rig, const Module::ProcessArgs& args, bo
 		// gate would have kept from running at all runs for the fraction.
 		const bool ramp = all && rampsApart && gating && n->dirty && !n->whole;
 		ramped += ramp;
+		n->unmarked = !n->dirty;
 		n->dirty = n->whole = false;
 		n->ranNow = true;
 		n->worked = true;
@@ -407,6 +472,13 @@ bool evaluate(const std::vector<Node*>& rig, const Module::ProcessArgs& args, bo
 			if (own)
 				for (Node* p : n->parents)
 					p->whole = true;
+			continue;
+		}
+		if (n->laneStill && gating) {
+			// The lane stood: the readers of nothing else sleep on.
+			for (size_t i = 0; i < n->parents.size(); i++)
+				if (!n->laneOnly[i])
+					n->parents[i]->dirty = n->parents[i]->whole = true;
 			continue;
 		}
 		for (Node* p : n->parents)

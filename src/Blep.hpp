@@ -4,6 +4,8 @@
 #include "plugin.hpp"
 #include <dsp/minblep.hpp>
 #include <array>
+#include <cmath>
+#include <utility>
 
 /** A band-limited step, the edge a Seq puts on its jack under a Clock in
 hertz (`Count::hertz`), its BLEP on. A step from one note to the next is a corner on
@@ -126,13 +128,23 @@ struct Decimate4 {
 	int same = 0; // how many points running, the newest back, are the newest's value
 	/** The four points of a frame, oldest first; the frame's value. */
 	float process(const float* x) {
+		push(x);
+		if (same >= TAPS)
+			return x[3];
+		return sum();
+	}
+	/** The four points of a frame taken into the window, its value not
+	summed: Eco's ring table (`EcoRing`) gives the value, and the window
+	stays what a frame played in full leaves, so the next one is. */
+	void push(const float* x) {
 		for (int j = 0; j < 4; j++) {
 			same = buf[(pos + TAPS - 1) % TAPS] == x[j] ? std::min(same + 1, TAPS) : 1;
 			buf[pos] = buf[pos + TAPS] = x[j];
 			pos = (pos + 1) % TAPS;
 		}
-		if (same >= TAPS)
-			return x[3];
+	}
+	/** The window through the kernel. */
+	float sum() const {
 		const float* k = kernel();
 		const float* b = buf + pos; // oldest first, as the kernel is
 		// Sixteen running sums, four vectors of four, a tap in sixteen to
@@ -153,6 +165,185 @@ struct Decimate4 {
 		for (float& b : buf)
 			b = v;
 		same = TAPS;
+	}
+	/** Eco's straight line (`EcoLine`): a window that holds nothing but a
+	line, its newest point `newest` and rising `slope` a frame, comes out as
+	the kernel's sum times the newest less its delay in frames times the
+	slope, two products where the window is a hundred and twenty-eight.
+	Equal to `process` on such a window but for the order of the sum, so a
+	few ulps apart. */
+	static float filteredLine(float newest, float slope) {
+		static const std::pair<float, float> gainLag = [] {
+			double gain = 0.0, lag = 0.0;
+			for (int i = 0; i < TAPS; i++) {
+				gain += kernel()[i];
+				lag += kernel()[i] * (TAPS - 1 - i) / 4.0;
+			}
+			return std::make_pair((float)gain, (float)lag);
+		}();
+		return gainLag.first * newest - gainLag.second * slope;
+	}
+	/** Filled with that line, as if it had run there for ever, so a frame
+	that leaves it is filtered as though every frame on it had been. */
+	void fillWithLine(float newest, float slope) {
+		for (int i = 0; i < TAPS; i++)
+			buf[i] = buf[i + TAPS] = newest - (float)(TAPS - 1 - i) * 0.25f * slope;
+		pos = 0;
+		same = 1;
+	}
+};
+
+/** Eco's shortcut for an oversampled jack running on a straight line, a saw
+under a Clock in hertz for most of its cycle (`Seq::bandLimit`): once the
+frames have followed one line long enough for the decimator's whole window
+to hold nothing else, each frame on it is the line's filtered value
+(`Decimate4::filteredLine`) and the window is not run; the first frame off
+it fills the window with the line (`Decimate4::fillWithLine`) and is filtered
+as before. A frame is on the line when it lands within `TOLERANCE` of where
+the line says, and the curve the Seq reads stood still under it
+(`Seq::ecoCurveHeld`), which is what makes this Eco's and not exact: a curve
+bending by less than that a frame is taken for straight, and a line's
+rounding is not the window's. The frames count from the line's first; the slope is the
+mean rise a frame since then. */
+struct EcoLine {
+	/** Frames on the line before the window holds nothing else: the
+	decimator's taps and a BLEP's, at four points a frame, and one more. */
+	static constexpr int SETTLED = (Blep::LEN + Decimate4::TAPS) / 4 + 1;
+	/** How near the line a frame must land, in volts: about a
+	hundred-thousandth of a semitone at a volt an octave, far under any
+	ear, and over a float's rounding of a line ten volts high. */
+	static constexpr float TOLERANCE = 1e-5f;
+	float from = 0.f, slope = 0.f;
+	int frames = 0;
+	bool skipping = false; // frames played by the shortcut, the window not run since
+	bool filled = false;   // begun where the shortcut left it, the window filled with the line it was on
+	float fillSlope = 0.f; // and that line's rise a frame
+	bool settled() const { return frames >= SETTLED; }
+	/** Whether the window holds this line and nothing else: settled on it,
+	played by the shortcut, or filled with it as the shortcut left it
+	(`leave`) and on it since. */
+	bool alone() const { return skipping || filled || settled(); }
+	/** The rise a frame of the line the window holds, where it is alone:
+	the line it was filled with until this one has its own measure, its
+	mean over as many frames as the shortcut needs. */
+	float windowSlope() const { return filled && !settled() ? fillSlope : slope; }
+	bool continuesTo(float v) const { return std::fabs(v - (from + slope * (float)(frames + 1))) <= TOLERANCE; }
+	void restartAt(float v) {
+		from = v;
+		slope = 0.f;
+		frames = 0;
+		filled = false;
+	}
+	void extendTo(float v) {
+		frames++;
+		slope = (v - from) / (float)frames;
+	}
+	/** Whether a frame played in full landing on `v` carries the line on,
+	or begins it where it has only its first frame. */
+	bool carriesOn(float v) const { return frames == 0 || continuesTo(v); }
+	/** Off the line after frames the shortcut played: the window `down`
+	filled with the line they were on, ending on `was`, and the line begun
+	again there. */
+	void leave(Decimate4& down, float was) {
+		if (!skipping)
+			return;
+		down.fillWithLine(was, slope);
+		fillSlope = slope;
+		restartAt(was);
+		skipping = false;
+		filled = true;
+	}
+};
+
+/** Eco's ring table (`ECO_RING`): the frames after a saw's edge, while the
+band-limit rings it out, read from a table of how the oversampled edge and
+the decimator answer a unit edge, rather than summed. A frame played in full
+sums the window; the filter is linear, so where the window held one straight
+line before the edge and the line carries on after it, shifted by the edge's
+height, the frame is the line's filtered value (`Decimate4::filteredLine`)
+plus the height times the table's answer at that many frames after an edge
+falling where this one fell in its frame, read between the two nearest of
+its rows; the floats' rounding, summed in another order, is what puts it a
+hair off the sum (`TOLERANCE`). The window and the edges are still
+fed the frame's points (`Decimate4::push`), so a frame played in full after
+it, whatever ends the ring, finds them as it would have. */
+struct EcoRing {
+	/** Frames after the edge the table covers, the edge's own first: the
+	window holds nothing of the edge from the frame after the last, the line
+	settled (`EcoLine::SETTLED`). */
+	static constexpr int K = EcoLine::SETTLED + 1;
+	/** How near the sum a frame from the table lands, in volts, the line's
+	own (`EcoLine::TOLERANCE`): the table is the sum's answer but for the
+	floats' rounding, a few microvolts on an edge of twenty volts, the most
+	a jack can jump. Held by the dev build's quiet check (`Seq::ecoRingFrame`). */
+	static constexpr float TOLERANCE = EcoLine::TOLERANCE;
+	/** Rows a quarter of the frame. An edge falls in the quarter before the
+	first of the frame's four points it reaches, which is where its BLEP is
+	put in (`Seq::bandLimit`), so the answer jumps where an edge crosses a
+	point and the table is a quarter at a time, each quarter's ends its own.
+	Inside one the BLEP's impulse is read between its own points
+	(`Blep::insert`), `Blep::O` to a quarter, so the answer is a straight
+	line between rows that far apart, and the table read between two of
+	them is the sum's own answer but for the floats' rounding. */
+	static constexpr int R = Blep::O;
+	/** The table, `R` + 1 rows a quarter, each `K` frames from the edge's
+	own: the frame's value less the line's, for an edge of one volt on a
+	window of nought, put in as `Seq::bandLimit` puts it, four points a
+	frame. */
+	static const float* table() {
+		static const std::vector<float> t = [] {
+			std::vector<float> e(4 * (R + 1) * K);
+			const float gain = Decimate4::filteredLine(1.f, 0.f);
+			std::unique_ptr<Decimate4> down(new Decimate4());
+			for (int q = 0; q < 4; q++)
+				for (int r = 0; r <= R; r++) {
+					// Where the edge falls, its quarter held at the row
+					// that begins it: the point it reaches is `q`'s.
+					const double tc = (q + (double)r / R) / 4.0;
+					Blep edges;
+					down->fill(0.f);
+					for (int k = 0; k < K; k++) {
+						float x[4];
+						for (int j = 0; j < 4; j++) {
+							if (k == 0 && j == q)
+								edges.insert(-(float)(((j + 1) / 4.0 - tc) * 4.0), 1.f);
+							x[j] = (k == 0 && j < q ? 0.f : 1.f) + edges.process();
+						}
+						e[((q * (R + 1)) + r) * K + k] = down->process(x) - gain;
+					}
+				}
+			return e;
+		}();
+		return t.data();
+	}
+	int64_t from = -1;       // the edge's frame, or none ringing
+	int quarter = 0;         // the quarter of its frame it fell in
+	float row = 0.f, h = 0.f; // where in that quarter, in rows, and its height
+	float slope = 0.f;        // the line's rise a frame, either side of it
+	/** An edge at `tc` of its frame: its quarter found by the very test
+	`Seq::bandLimit` puts a point before or after the edge by. */
+	void fell(double tc) {
+		quarter = 0;
+		while (quarter < 3 && (quarter + 1) / 4.0 < tc)
+			quarter++;
+		row = (float)((tc * 4.0 - quarter) * R);
+	}
+	/** The frames since the edge where `frame` is one the table covers and
+	the line has carried on unbroken from the edge (`line`, begun again
+	there), else nought. The walk straight on one straight curve either
+	side of the edge (`Seq::bandLimit`) and the frames since on one line
+	are what make the line after the edge the line before it, shifted. */
+	int at(int64_t frame, const EcoLine& line) const {
+		const int64_t k = frame - from;
+		return from >= 0 && k > 0 && k < K && line.frames == k - 1 ? (int)k : 0;
+	}
+	/** The frame's value, `k` frames after the edge, its naive value
+	`naive`. */
+	float value(int k, float naive) const {
+		const int lo = std::min(std::max((int)row, 0), R - 1);
+		const float f = row - (float)lo;
+		const float* e = table() + (quarter * (R + 1) + lo) * K + k;
+		return Decimate4::filteredLine(naive, slope) + h * (e[0] + f * (e[K] - e[0]));
 	}
 };
 

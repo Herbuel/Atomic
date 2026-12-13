@@ -178,7 +178,7 @@ inline int offerGroups(uint64_t o, int i) { return (int)((o >> (8 * i + 4)) & 0x
 
 /** Free: a module a gatherer may take, one no gatherer to its left has. */
 inline bool freeToGather(tree::Node* m) {
-	return faceOf(m) != manifest::F_NONE && !(m->told() & tree::TOLD_BUNDLED);
+	return !m->hidden && faceOf(m) != manifest::F_NONE && !(m->told() & tree::TOLD_BUNDLED);
 }
 inline bool gathersNothing(tree::Node* m);
 /** Free for a gatherer that `sums` (a Mix) or bundles (a Poly): free, and to
@@ -189,9 +189,10 @@ inline bool freeFor(tree::Node* m, bool sums) {
 }
 /** An Atn carrying no signal, its arrow unlit and IN empty: a configurator,
 or standalone in its rig, a router of an empty IN (`Atn::standaloneParse`),
-which a gatherer neither takes nor lets part a group. */
+which a gatherer neither takes nor lets part a group; and a node no search
+finds (`Node::hidden`). */
 inline bool unseen(tree::Node* m) {
-	return m->manifestId() == manifest::M_ATN || (m->manifestId() == manifest::M_VCA && faceOf(m) == manifest::F_NONE);
+	return m->hidden || m->manifestId() == manifest::M_ATN || (m->manifestId() == manifest::M_VCA && faceOf(m) == manifest::F_NONE);
 }
 /** Each free module of `kind` to the left of `place`, its group from the
 left, into `group`, nought for every other module; the count of groups
@@ -213,18 +214,18 @@ inline int groupsOf(const tree::Left& left, int place, bool sums, int kind, int*
 	return g;
 }
 /** The offer, over the same parse: every free kind to the left, nearest
-first. */
-inline uint64_t offerOf(const tree::Left& left, int place, bool sums) {
+first. `group` is room for `place` ints, the caller's, kept from bond to bond
+so a parse on the audio thread allocates nothing. */
+inline uint64_t offerOf(const tree::Left& left, int place, bool sums, int* group) {
 	uint64_t o = 0;
 	int n = 0, seen[OFFER_MAX];
-	std::vector<int> group(place > 0 ? place : 1);
 	for (int i = place - 1; i >= 0 && n < OFFER_MAX; i--) {
 		if (!freeFor(left[i], sums))
 			continue;
 		const int k = faceOf(left[i]);
 		if (std::find(seen, seen + n, k) != seen + n)
 			continue;
-		o |= packOffer(n, k, groupsOf(left, place, sums, k, group.data()));
+		o |= packOffer(n, k, groupsOf(left, place, sums, k, group));
 		seen[n++] = k;
 	}
 	return o;
@@ -247,15 +248,14 @@ gatherer came to them. `most` is how many rows the gatherer has, a Poly's
 sixteen or a Mix's sixty-four, and a member it had no row for would be taken
 from the gatherer to its right for nothing. `choice` is the strip's: the nearest
 kind, or a kind and a group of it. `sums` is whether the gatherer is a Mix
-(`freeFor`). */
-inline int gather(const tree::Left& left, int place, bool sums, std::vector<Member*>& chain, int most = GATHER_MAX,
+(`freeFor`). `group` is room for `place` ints, as `offerOf`'s. */
+inline int gather(const tree::Left& left, int place, bool sums, std::vector<Member*>& chain, int* group, int most = GATHER_MAX,
                   Choice choice = Choice()) {
 	chain.clear();
 	const int kind = choice.kind < 0 ? nearestKind(left, place, sums) : choice.kind;
 	if (kind < 0)
 		return -1;
-	std::vector<int> group(place > 0 ? place : 1);
-	groupsOf(left, place, sums, kind, group.data());
+	groupsOf(left, place, sums, kind, group);
 	for (int i = place - 1; i >= 0 && (int)chain.size() < most; i--)
 		if (group[i] > 0 && (choice.group == 0 || group[i] == choice.group))
 			chain.insert(chain.begin(), static_cast<Member*>(left[i]));
@@ -341,6 +341,10 @@ struct GatherReads {
 	/** Whether I gather nothing, no member and no cable in IN, as the parse
 	left me: read by a gatherer to my right in the same parse, after mine. */
 	virtual bool gathersNothing() = 0;
+	/** The kind I took, as the parse left me, minus one where I took no
+	module: read in the same way, for what a gatherer to my right was left
+	(`takenWords`). */
+	virtual int tookKind() = 0;
 	/** The channel of my jack row `r` goes out on, counted from one, read
 	on the UI thread from the params as they stand: a Poly's rows left on
 	before it and itself, nought for a row left out; nought for a Mix, whose
@@ -356,6 +360,14 @@ inline bool gathersNothing(tree::Node* m) {
 		return false;
 	GatherReads* g = dynamic_cast<GatherReads*>(static_cast<Member*>(m));
 	return g && g->gathersNothing();
+}
+/** The kind a gatherer took, as `gathersNothing` reads it; minus one for a
+module that is no gatherer. */
+inline int tookKind(tree::Node* m) {
+	if (!gatherer(m->manifestId()))
+		return -1;
+	GatherReads* g = dynamic_cast<GatherReads*>(static_cast<Member*>(m));
+	return g ? g->tookKind() : -1;
 }
 
 /** What a Poly and a Mix share: a source a row, the cables stacked in IN,
@@ -418,6 +430,7 @@ the hover, while cables are stacked in IN. */
 	std::atomic<bool> fromJackNow{false};
 
 	Gatherer() {
+		chain.reserve(ROWS);
 		for (int c = 0; c < BARS; c++)
 			shown[c].store(HeldSpan().packed(), std::memory_order_relaxed);
 		for (int c = 0; c < ROWS; c++)
@@ -441,6 +454,11 @@ the hover, while cables are stacked in IN. */
 			this->oweParse();
 	}
 	std::vector<Member*> chain; // what I gather, leftmost first
+	// Where the groups to my left are worked out, a place each, as long as
+	// the most the rig can grow to (the host reserves its nodes for every
+	// playhead a cable can bring), so a bond while the patch plays, a
+	// channel count moving, allocates nothing.
+	std::vector<int> groupScratch;
 	/** A gatherer colours everything it gathers, which is cleared for the
 	whole rig every wake, so it is at every wake too. */
 	bool atEveryWake() override { return true; }
@@ -464,16 +482,54 @@ the hover, while cables are stacked in IN. */
 		choiceParsed = choiceCode();
 		leftParsed = left.size() > 0;
 		const bool sums = readerKind() == READ_MIX;
-		offerWork = offerOf(left, place, sums);
+		groupScratch.reserve(std::max<size_t>(left.rig.capacity(), 1));
+		groupScratch.resize(std::max(place, 1));
+		offerWork = offerOf(left, place, sums, groupScratch.data());
 		const bool jack = inputs[Self::IN_INPUT].isConnected();
 		jackParsed = jack;
 		nearestWork = jack ? -1 : nearestKind(left, place, sums);
-		kindWork = jack ? -1 : gather(left, place, sums, chain, ROWS, Choice::of(choiceParsed));
+		kindWork = jack ? -1 : gather(left, place, sums, chain, groupScratch.data(), ROWS, Choice::of(choiceParsed));
+		// What was taken before me, read before I tell my own members.
+		tookParsed(left);
 		takeGathered(chain);
+	}
+	/** The modules of the kind I gather that a gatherer to my left took
+	first, and the Polys and Mixes that took them, a byte each, the count
+	lowest, for the strip's tooltip (`takenWords`): the pool shared out is
+	the design, and the panel says so where a player would miss what went. */
+	uint32_t takenWork = 0;
+	std::atomic<uint32_t> takenNow{0};
+	void tookParsed(const tree::Left& left) {
+		int taken = 0, polys = 0, mixes = 0;
+		for (int i = 0; kindWork >= 0 && i < place; i++) {
+			tree::Node* m = left[i];
+			if (m->hidden)
+				continue;
+			if (faceOf(m) == kindWork && (m->told() & tree::TOLD_BUNDLED))
+				taken++;
+			if (rig::tookKind(m) == kindWork)
+				(m->manifestId() == manifest::M_MIX ? mixes : polys)++;
+		}
+		takenWork = polys + mixes == 0 ? 0u : (uint32_t)(std::min(taken, 255) | std::min(polys, 255) << 8 | std::min(mixes, 255) << 16);
+	}
+	/** Who took them and how many, a sentence, empty where none was. */
+	std::string takenWords() {
+		const uint32_t t = relaxed(takenNow);
+		const int taken = t & 0xff, polys = t >> 8 & 0xff, mixes = t >> 16 & 0xff;
+		const int kind = relaxed(gatheredNow);
+		if (taken == 0 || kind < 0)
+			return std::string();
+		const std::string poly = polys > 1 ? "POLYs" : "a POLY", mix = mixes > 1 ? "MIXes" : "a MIX";
+		std::string who = polys && mixes ? poly + " and " + mix : polys ? poly : mix;
+		who[0] = (char)std::toupper((unsigned char)who[0]);
+		const FaceWords& w = faceWords(kind);
+		const std::string what = taken == 1 ? std::string("one ") + w.word : string::f("%d %s", taken, w.words);
+		return string::f(GATHER_TAKEN, who.c_str(), what.c_str());
 	}
 	bool jackParsed = false; // whether the parse found a cable in IN
 	bool leftParsed = false; // whether the parse found anything to my left
 	bool gathersNothing() override { return chain.empty() && !jackParsed; }
+	int tookKind() override { return chain.empty() ? -1 : kindWork; }
 	int choiceParam() override { return Self::GATHER_PARAM; }
 	/** The strip's choice as it stands, an integer from its param. */
 	int choiceCode() { return wholeOf(params[Self::GATHER_PARAM].getValue()); }
@@ -500,8 +556,12 @@ the hover, while cables are stacked in IN. */
 					grouped = Choice::of(code).kind;
 					break;
 				}
-		const std::string lesson =
+		const std::string group =
 		    grouped < 0 ? std::string() : string::f(GATHER_GROUP_WORDS, faceWords(grouped).name);
+		// And what a gatherer to my left took first, which the strip's word
+		// alone hides.
+		const std::string taken = takenWords();
+		const std::string lesson = group.empty() ? taken : taken.empty() ? group : taken + " " + group;
 		retipParam(this, Self::GATHER_PARAM, {w.name, lesson.c_str(), c.size() > 1 ? Gestures{w.drag} : Gestures{}});
 	}
 	/** What the strip asks for, in a sentence's words, for a jack's
@@ -516,6 +576,14 @@ the hover, while cables are stacked in IN. */
 		return c.group > 0 ? string::f("group %d of %s", c.group, all.c_str()) : all;
 	}
 	uint64_t offerWork = 0;
+	/** The rows whose source is a Seq arpeggiating a Poly, a bit a row, as
+	the wake leaves them (`Member::arpeggiates`). */
+	static_assert(ROWS <= 64, "a bit a row fits one word");
+	uint64_t arpWork = 0;
+	std::atomic<uint64_t> arpNow{0};
+	/** What row `c`'s source is doing that its name does not say, for its
+	tooltip, a Poly's and a Mix's alike: empty for most. */
+	const char* rowDoing(int c) { return c >= 0 && c < ROWS && (relaxed(arpNow) >> c & 1) ? GATHER_ARP_ROW : ""; }
 
 	/** What came in, a source a row, into `srcV` and its colour, kind and
 	module beside it: the cable in IN, its stacked cables one by one, or
@@ -526,6 +594,7 @@ the hover, while cables are stacked in IN. */
 		srcN = 0;
 		dropped = 0;
 		stacked = false;
+		arpWork = 0;
 		if (fromJack) {
 			float each[Stack::ROWS];
 			const int k = stack.read(each);
@@ -549,8 +618,13 @@ the hover, while cables are stacked in IN. */
 			float got[GATHER_MOST + GATHER_MAX]; // a Poly member gives up to sixteen past the rows already had
 			for (Member* m : chain) {
 				// A chord gives every note, and a bar of gates across Trgs
-				// every gate.
-				const int k = m->channelsOut(got + srcN);
+				// every gate; a cable's full sixteen asks for any past
+				// them, a Seq's playheads' (`voicesOut`), so a Mix of
+				// sixty-four rows sums them where OUT stops, and a Poly
+				// says it left them out.
+				int k = m->channelsOut(got + srcN);
+				if (k == PORT_MAX_CHANNELS)
+					k = m->voicesOut(got + srcN, GATHER_MOST + GATHER_MAX - srcN);
 				if (k <= 0)
 					continue;
 				dropped += std::max(srcN + k - ROWS, 0);
@@ -567,6 +641,8 @@ the hover, while cables are stacked in IN. */
 					// the parse's, so no member is asked it again.
 					srcKind[c] = kindWork;
 					srcId[c] = m->id;
+					if (m->arpeggiates())
+						arpWork |= 1ull << c;
 				}
 				srcN = std::min(srcN + k, ROWS);
 			}
@@ -732,6 +808,8 @@ the hover, while cables are stacked in IN. */
 			                std::memory_order_relaxed);
 		header.store(headerWork, std::memory_order_relaxed);
 		offerNow.store(offerWork, std::memory_order_relaxed);
+		takenNow.store(takenWork, std::memory_order_relaxed);
+		arpNow.store(arpWork, std::memory_order_relaxed);
 		gatheredNow.store(kindWork, std::memory_order_relaxed);
 		nearestNow.store(nearestWork, std::memory_order_relaxed);
 		// The strip stands while there is something to choose among, or a

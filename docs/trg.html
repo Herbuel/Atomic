@@ -11,14 +11,14 @@ L 7.6 105.4 | IN | gates on a poly cable, a channel per trigger
 R 7.6 30.1 | Triggers | click to fire or light; drag across for several
 R 7.6 117.9 | OUT | a channel per trigger
 ]]
-<p>A new TRG is in <b>pulse mode</b>, where a click on a trigger fires 10 V for 1 ms on its channel. With pulse mode off each trigger is a toggle, its channel at 10 V while it is lit. Turning pulse mode back on clears the lit triggers.</p>
+<p>A new TRG is in <b>pulse mode</b>, where a click on a trigger fires 10 V for 1 ms on its channel. Under a SEQ that a CLK drives, the pie on the corner of OUT's block lengthens it, a pulse a cable fires standing that share of the time between its rises, up to all of it, a gate (see <a href="seq.html#gate">Gate length</a>); alone there is no step to take a share of, and no pie. With pulse mode off each trigger is a toggle, its channel at 10 V while it is lit. Turning pulse mode back on clears the lit triggers.</p>
 <p>IN plays gates from elsewhere on the triggers, in place of the pattern you set. In pulse mode each gate fires its trigger as it rises; with pulse mode off the gates pass through as they are.</p>
 </section>
 
 <section><h2>A trigger sequencer</h2>
 <p>To the left of a <a href="seq.html">SEQ</a>, each trigger is a step, and the SEQ's TRIG fires as the playhead lands on a lit one. Next to a SEQ the triggers are toggles.</p>
 [[pic trg-bonded | A CLK, a TRG of eight triggers with the first, fourth and seventh lit, and a SEQ | A tresillo over eight steps; the SEQ's playhead is the yellow line.]]
-<p>The pulse in the corner of the block's leftmost TRG sets the whole block. On, as a new TRG comes, the TRIG fires as the playhead lands on a lit trigger; off, the TRIG holds a gate while the playhead stands on a lit one, so three lit side by side are one gate three steps long.</p>
+<p>The pulse in the corner of the block's leftmost TRG sets the whole block. On, as a new TRG comes, the TRIG fires as the playhead lands on a lit trigger, as long as that TRG's pie says; off, the TRIG holds a gate while the playhead stands on a lit one, so three lit side by side are one gate three steps long.</p>
 <p>IN sets the steps from a poly cable, a channel a trigger, for as long as it is plugged; pull it and your own pattern is back. One TRG's OUT into another's IN hands its pattern on, and the second SEQ plays it in its own time and its own mode.</p>
 <p>Hover over a TRG a SEQ steps and the small arrows either side of IN switch it to JUMP: a trigger into it sends the playhead to the TRG's first step on the next tick, so TRGs of eight triggers jump in bars of eight. In JUMP the cable sets no triggers. The arrows either side of OUT switch it to TRG, which fires as the playhead arrives at the TRG, whether its first trigger is lit or not, and once a cycle on a TRG the playhead never leaves. A poly cable's channel n sends playhead n, and TRG fires channel n for playhead n, as on every <a href="seq.html#step-jacks">step a SEQ walks</a>. A click on the arrows sets the whole block, ⌘-click this TRG alone. A TRG on its own has no playhead to send or follow, so it has no arrows.</p>
 <p>A SEQ steps the whole <a href="bonding.html#block">block</a> of TRGs to its left, and plays it one of two ways: a trigger a step, one pattern across all the TRGs, or with its poly steps on, a TRG a step. The next two sections take each in turn.</p>
@@ -47,8 +47,8 @@ L 0.5 29.9 | P | poly steps on or off
 [[pic trg-eoc | A CLK, a TRG and a SEQ, the SEQ's EOC cabled into the TRG's eighth trigger | A fill on every other cycle.]]
 <h3>Out of a trigger</h3>
 <p>On a TRG alone, a cable out of a trigger carries that trigger's own pulses or gate. Next to a SEQ, it fires each time the playhead reaches that trigger, lit or not; with poly steps on, only on the steps where it is lit.</p>
-<p>For example, patched into the CLK's RESET, a trigger ends the pattern where it stands: the CLK resets as the playhead reaches it, and step one plays in its place.</p>
-[[pic trg-cables | A CLK, a TRG and a SEQ, the TRG's third trigger cabled into the CLK's RESET | A two-step loop, the third trigger into RESET.]]
+<p>For example, patched into the CLK's R.ALL, a trigger ends the pattern where it stands: the CLK resets as the playhead reaches it, and step one plays in its place.</p>
+[[pic trg-cables | A CLK, a TRG and a SEQ, the TRG's third trigger cabled into the CLK's R.ALL | A two-step loop, the third trigger into RESET.]]
 </section>
 
 <section id="lengths"><h2>Patterns of different lengths</h2>
@@ -61,8 +61,8 @@ L 0.5 29.9 | P | poly steps on or off
 </section>
 
 <section id="button"><h2>A reset button</h2>
-<p>For a reset you can play from a controller, give a TRG one trigger, turn its pulse mode off and cable its OUT into the CLK's <a href="clk.html#reset">RESET</a>. With pulse mode off the trigger is a parameter, so Rack's MIDI-Map can put it on a pad: each press lights it, and the rig restarts as it does from the <a href="clk.html#bracket">bracket's RESET</a>.</p>
-[[pair trg-reset-button | A TRG of one trigger with pulse mode off, its OUT cabled into the RESET of the CLK to its right, then three CVs and a SEQ | trg-reset-bracket | The same rig with the TRG uncabled, the bracket reading RESET under the pointer | Either restarts the rig.]]
+<p>For a reset you can play from a controller, give a TRG one trigger, turn its pulse mode off and cable its OUT into the CLK's <a href="clk.html#reset">R.ALL</a>. With pulse mode off the trigger is a parameter, so Rack's MIDI-Map can put it on a pad: each press lights it, and the rig restarts as it does from the <a href="clk.html#bracket">bracket's RESET</a>.</p>
+[[pair trg-reset-button | A TRG of one trigger with pulse mode off, its OUT cabled into the R.ALL of the CLK to its right, then three CVs and a SEQ | trg-reset-bracket | The same rig with the TRG uncabled, the bracket reading RESET under the pointer | Either restarts the rig.]]
 </section>
 
 <section><h2>Shortcuts</h2>

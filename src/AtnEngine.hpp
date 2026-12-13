@@ -265,6 +265,7 @@ struct Atn final : Cartridge, Probe {
 		UNI_PARAM, // the variant, BI nought and UNI one (`uniWork`)
 		OUT_VARIANT_PARAM, // the OUT jack's variant while a Seq walks me, its arrows' alone, a CV's (`stepJacks`)
 		IN_VARIANT_PARAM,  // and the IN jack's (`stepIns`)
+		GATE_PARAM,        // the gate pie over TRG, how long its pulses stand (`configGate`)
 		PARAMS_LEN
 	};
 	enum InputId {
@@ -627,9 +628,10 @@ struct Atn final : Cartridge, Probe {
 		arrowGuessed = true;
 		Cartridge::fromJson(rootJ);
 	}
-	json_t* dataToJson() override {
+	uint64_t settingsKey() override { return arrowGuessed; }
+	json_t* settingsJson(uint64_t key) override {
 		json_t* j = json_object();
-		json_object_set_new(j, "arrowGuessed", json_boolean(arrowGuessed));
+		json_object_set_new(j, "arrowGuessed", json_boolean(key));
 		return j;
 	}
 	void dataFromJson(json_t* rootJ) override {
@@ -844,6 +846,7 @@ struct Atn final : Cartridge, Probe {
 		// in the jack, so the row stays the cabled one (`beforeParse`).
 		configSwitch(OUT_VARIANT_PARAM, 0.f, STEP_OUTS - 1, STEP_OUT, "Output variant", {"OUT", "TRG"});
 		stepJacks(CV_OUTPUT, OUT_VARIANT_PARAM);
+		configGate(GATE_PARAM);
 		configSwitch(IN_VARIANT_PARAM, 0.f, STEP_INS - 1, STEP_SET, "Input variant", {"SET", "JUMP"});
 		stepIns(IN_VARIANT_PARAM);
 	}
@@ -1133,14 +1136,16 @@ struct Atn final : Cartridge, Probe {
 	ends in volts from C4: the lowest note of the pattern at or over the
 	foot and the highest at or under the top, as the CVs walk them
 	(`Slots::windowNotes`), the one note nearest the foot where none is
-	between; no offset moves them after, the floor being the offset. */
+	between; no offset moves them after, the floor being the offset. The
+	ends are on the keys as set, so the keyboard's transpose moves them, in
+	semitones here and by degrees after the snap (`Mapping::asSet`). */
 	void uniEnds(float lo, float hi, int& foot, int& top) {
 		const Scale scale = snapScale.load();
 		foot = wholeOf(lo * 12.f);
 		top = wholeOf(hi * 12.f);
 		if (!scale.any() || scale.spread)
 			return;
-		const int a = foot, b = top;
+		const int a = foot + scale.base, b = top + scale.base;
 		foot = noteAtOrAbove(a, scale);
 		top = noteAtOrBelow(b, scale);
 		if (top < foot)
@@ -1274,11 +1279,11 @@ struct Atn final : Cartridge, Probe {
 	looks seen so a spike is never stepped over, and it is the one thing
 	here that falls on its own, so it is the one thing an Atn asks the tick
 	for. */
-	bool wantsTick() override {
+	bool busy() override {
 		if (gainGlide.moving() || ofsGlide.moving())
 			return true;
 		if (!running())
-			return Cartridge::wantsTick();
+			return Cartridge::busy();
 		// The router's signal moves as a cable of my own does, and the Seq
 		// routing it never wakes me, so it asks for the tick by itself, or a
 		// routed Atn with nothing of its own would show nothing. And an OUT
@@ -1286,7 +1291,7 @@ struct Atn final : Cartridge, Probe {
 		// cable does: without the tick its meter is fed only by a sample a
 		// touch or a stir happens to land on the control period, so a fresh
 		// OUT Atn shows nothing until a knob is nudged (atn-out-meter).
-		return Cartridge::wantsTick() || meter.falling() || cv.live() || routed.any() || outParse;
+		return Cartridge::busy() || meter.falling() || cv.live() || routed.any() || outParse;
 	}
 	/** Bypassed, my meter follows what OUT now carries, as the jack's light
 	does (`Member::processBypass`), falling to it at the screen's pace from
@@ -1303,8 +1308,9 @@ struct Atn final : Cartridge, Probe {
 		if ((args.frame % CONTROL_PERIOD) == 0)
 			meter.mark(v, meter.anchorWas, args);
 	}
-	bool everySample(const ProcessArgs& args) override {
-		// The faders' glides first, so the meter's anchor is this sample's.
+	bool sample(const ProcessArgs& args) override {
+		// After the base; the faders' glides first, so the meter's anchor is
+		// this sample's.
 		const bool land = landing();
 		bool glided = gainGlide.step(params[GAIN_PARAM].getValue(), args.sampleRate, args.frame, land);
 		glided |= ofsGlide.step(params[OFS_PARAM].getValue(), args.sampleRate, args.frame, land);
@@ -1315,7 +1321,7 @@ struct Atn final : Cartridge, Probe {
 		// say before it, so the anchor is the offset itself.
 		if ((args.frame % CONTROL_PERIOD) == 0)
 			meter.mark(v, running() ? offsetAlone(ofsVolts()) : 0.f, args);
-		return Cartridge::everySample(args) || glided;
+		return glided;
 	}
 
 
@@ -1598,9 +1604,13 @@ struct Atn final : Cartridge, Probe {
 			// a volt the octave from C4: a span of notes already, which no
 			// keyboard lays again, the CVs walking the pattern's notes
 			// between (`Slots::windowNotes`), with no shift after the snap.
+			// The ends are notes on the keys as set, so the keyboard's
+			// transpose moves the notes walked between them, by semitones
+			// as by degrees (`Mapping::asSet`).
 			shapeAtn(m, top);
 			m.preShift += OfsCore::volts(amount);
 			m.spanned = notesWork;
+			m.asSet = notesWork;
 			return;
 		}
 		if (plainHeld()) {
