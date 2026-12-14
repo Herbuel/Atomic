@@ -926,8 +926,10 @@ struct MemberFace {
 	virtual bool previewing() { return holding(); }
 	/** At build: a playhead walking this member's block takes a lane;
 	`across` when it walks the block a member a step, as a Seq set to Across
-	walks Trgs, the one way a block is walked as a whole. */
-	virtual int addLane(int color, bool across) = 0;
+	walks Trgs, the one way a block is walked as a whole; `ghost` when the
+	playhead is a poly channel's and not a Seq's own, drawn only where room is
+	left (`Cartridge::packLanes`). */
+	virtual int addLane(int color, bool across, bool ghost) = 0;
 	/** At build, after `addLane`: this member is the leftmost of the block
 	a reader walks, the one place a setting of the whole block is kept. */
 	virtual void leads() {}

@@ -220,12 +220,16 @@ struct Crv final : Cartridge, Probe {
 	std::atomic<bool> bondedNow{false}, joinedInNow{false}, joinedOutNow{false};
 	std::atomic<float> prevBNow{NAN};
 	std::atomic<float> ownAlongNow{-1.f}, shapeNow{0.f};
-	std::atomic<float> alongNow[MAX_LANES];
+	// Where each drawn slot's lane stands along me, in the slots `packLanes`
+	// chose, below nought where it is not lit here.
+	std::atomic<float> alongNow[MAX_DRAWN_LANES];
 	// Where each lane's walk stands along me under a PHASE turn that parts it
 	// from the light, for the halo; below nought where it does not stand
 	// here, or stands on the light itself.
 	float haloWork[MAX_LANES];
-	std::atomic<float> haloNow[MAX_LANES];
+	std::atomic<float> haloNow[MAX_DRAWN_LANES];
+	// The colour of the block's first playhead, -1 with none: the curve's.
+	std::atomic<int> walkedNow{-1};
 
 	/** A fresh CRV falls from ten to minus ten, straight: an envelope the
 	moment a Seq reads it. The defaults its params are configured with, and
@@ -263,8 +267,9 @@ struct Crv final : Cartridge, Probe {
 		configSwitch(IN_VARIANT_PARAM, 0.f, STEP_INS - 1, STEP_SET, "Input variant", {"SET", "JUMP"});
 		stepIns(IN_VARIANT_PARAM);
 		configOutput(OUT_OUTPUT, "Curve");
-		for (int i = 0; i < MAX_LANES; i++) {
+		for (int i = 0; i < MAX_LANES; i++)
 			haloWork[i] = -1.f;
+		for (int i = 0; i < MAX_DRAWN_LANES; i++) {
 			alongNow[i].store(-1.f, std::memory_order_relaxed);
 			haloNow[i].store(-1.f, std::memory_order_relaxed);
 		}
@@ -545,22 +550,19 @@ struct Crv final : Cartridge, Probe {
 		prevBNow.store(prevB, std::memory_order_relaxed);
 		ownAlongNow.store(ownAlong, std::memory_order_relaxed);
 		shapeNow.store(cSet, std::memory_order_relaxed);
-		// Every lane dealt, and every lane a publish before this one showed
-		// that a parse has since taken away, put out: what stands past my
-		// lanes is then the same whichever wake last published, a publish
-		// left to a later wake being the same publish (`lanesShown`).
-		const int shown = std::min(std::max(nlanes, lanesShown), (int)MAX_LANES);
-		for (int i = 0; i < shown; i++)
-			alongNow[i].store(i < nlanes && laneLit[i] ? alongWork[i] : -1.f, std::memory_order_relaxed);
-		// The halo, where the walk stands apart from the light: nothing
-		// where the two coincide, which with no turn they always do.
-		for (int i = 0; i < shown; i++) {
-			const bool apart = i < nlanes && laneBase[i] && haloWork[i] >= 0.f && !(laneLit[i] && haloWork[i] == alongWork[i]);
-			haloNow[i].store(apart ? haloWork[i] : -1.f, std::memory_order_relaxed);
+		// Every drawn slot, in the lanes `packLanes` just chose for it, and
+		// a slot with none put out: what a publish shows is then the same
+		// whichever wake last published, whatever a parse took away.
+		for (int s = 0; s < MAX_DRAWN_LANES; s++) {
+			const int i = slotLane[s];
+			alongNow[s].store(i >= 0 && laneLit[i] ? alongWork[i] : -1.f, std::memory_order_relaxed);
+			// The halo, where the walk stands apart from the light: nothing
+			// where the two coincide, which with no turn they always do.
+			const bool apart = i >= 0 && laneBase[i] && haloWork[i] >= 0.f && !(laneLit[i] && haloWork[i] == alongWork[i]);
+			haloNow[s].store(apart ? haloWork[i] : -1.f, std::memory_order_relaxed);
 		}
-		lanesShown = nlanes;
+		walkedNow.store(nlanes > 0 ? clamp(laneColor[0], 0, MAX_COLORS - 1) : -1, std::memory_order_relaxed);
 	}
-	int lanesShown = 0; // the lanes the last publish showed (`publishReads`)
 	/** The lights my screen shows, nought to one along me: where each Seq
 	standing on me is, or alone where IN reads me. */
 	int lightsNow(float* along, NVGcolor* cols) {
@@ -685,8 +687,7 @@ struct Crv final : Cartridge, Probe {
 	my start, and a block is one curve in one colour, so its cable colours
 	nothing. */
 	NVGcolor curveColor() {
-		const uint64_t q = relaxed(lanesPacked);
-		const int walked = (q & 0xf) > 0 ? (int)((q >> 11) & 0xf) : -1;
+		const int walked = relaxed(walkedNow);
 		if (dev().oldColors)
 			return playColor(walked);
 		return schemeColor(walked, relaxed(bondedNow) ? 0u : relaxed(inRGB), relaxed(bondedUi),

@@ -733,30 +733,55 @@ inline const std::vector<Seat>* seatsOf(ModuleWidget* mine) {
 	return &out;
 }
 
-/** The modules of kind T touching `me` in its run, it among them, left to
-right, as the engine has the block: walked along the hand's run (`seatsOf`),
-never the expander links a stopped engine never forms, which ends at a
-bypassed module as the engine's rig does. `me` alone when it stands in no
-run. A CRV's block and a Trg's are this one walk. */
-template <class T>
-inline std::vector<T*> touchingOf(ModuleWidget* mine, T* me) {
+/** The modules of `me`'s own class touching `me` in the run `mine` stands
+in, it among them, left to right, as the engine has the block: walked along
+the hand's run (`seatsOf`), never the expander links a stopped engine never
+forms, which ends at a bypassed module as the engine's rig does. `me` alone
+when it stands in no run. A CRV's block and a Trg's are this one walk.
+`mine` is `me`'s panel, or another standing in its run whose part handles
+`me`'s param (the SEQ's handle on its block's gate pie, `addGatePie`). */
+inline std::vector<Member*> touchingOf(ModuleWidget* mine, Member* me) {
 	const std::vector<Seat>* run = seatsOf(mine);
 	const int n = run ? (int)run->size() : 0;
 	int i = 0;
 	while (i < n && (*run)[i].member != me)
 		i++;
 	if (i >= n)
-		return std::vector<T*>(1, me);
+		return std::vector<Member*>(1, me);
+	const std::type_info& kind = *(*run)[i].type;
 	int lo = i, hi = i;
-	while (lo > 0 && (*run)[lo - 1].template as<T>())
+	while (lo > 0 && *(*run)[lo - 1].type == kind)
 		lo--;
-	while (hi + 1 < n && (*run)[hi + 1].template as<T>())
+	while (hi + 1 < n && *(*run)[hi + 1].type == kind)
 		hi++;
-	std::vector<T*> out;
+	std::vector<Member*> out;
 	out.reserve(hi - lo + 1);
 	for (int k = lo; k <= hi; k++)
-		out.push_back(static_cast<T*>((*run)[k].member));
+		out.push_back((*run)[k].member);
 	return out;
+}
+/** The same walk with `me`'s class at hand, its block as that class. */
+template <class T>
+inline std::vector<T*> touchingOf(ModuleWidget* mine, T* me) {
+	std::vector<T*> out;
+	for (Member* m : touchingOf(mine, static_cast<Member*>(me)))
+		out.push_back(static_cast<T*>(m));
+	return out;
+}
+/** The member with Rack's id `id`, while the engine still holds it and it
+stands in `mine`'s run, or null: what a panel finds by a module a wake
+published (`Seq::leadNow`), through the hand's run, never the expander
+links. The id goes through the engine first, so a module deleted this
+frame is null at once: the runs are kept for the frame and the history's
+step, and may still hold a module deleted since; the run is then only
+compared with, never read. */
+inline Member* memberInRun(ModuleWidget* mine, int64_t id) {
+	Member* m = id >= 0 ? dynamic_cast<Member*>(APP->engine->getModule(id)) : nullptr;
+	if (const std::vector<Seat>* run = m ? seatsOf(mine) : nullptr)
+		for (const Seat& s : *run)
+			if (s.member == m)
+				return m;
+	return nullptr;
 }
 
 /** Whether another module of kind T stands anywhere in `me`'s run, none

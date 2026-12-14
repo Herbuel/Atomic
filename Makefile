@@ -47,6 +47,9 @@ DISTRIBUTABLES += window.json
 DISTRIBUTABLES += $(wildcard LICENSE*)
 # The factory rigs, shipped with the plugin and never written (src/Rig.cpp).
 DISTRIBUTABLES += rigs
+# The plugin's page in the VCV Library, read from the package (manual/plugin.md,
+# its pictures beside it); the rest of manual/ is the website's and stays out.
+DISTRIBUTABLES += manual/plugin.md manual/images
 
 include $(RACK_DIR)/plugin.mk
 

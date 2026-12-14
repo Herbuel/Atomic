@@ -878,21 +878,89 @@ inline EdgeTab gatePieTab(float blockY, int side = 1) {
 	return t;
 }
 
-/** `mod`'s gate pie, param `param`, on the top corner of the block opening
-at `blockY` (`gatePieTab`), shown while `shown` says the jack puts out
-triggers and a step they are a share of is known (`Member::stepKnownShown`),
-the one rule for every pie, so no module adds its own: a value alone (`EdgeLampParam`), its rim the share of the step,
-shift on the tenths, and the same length on every module of its kind
-touching it (`touchingOf`, the walk `setAlongBlock` takes for a jack's
-variant), in the stroke's one undo: with `cmd` held, or, where `cmdAlone`,
-unless `cmd` is held, a step's pie being set on its whole block as its
-variant arrows set it. A double click's reset reaches the same modules. The
-panel draws its tab (`drawOutBlock`) wherever it is shown. */
-template <class T>
-inline EdgeLampParam* addGatePie(ModuleWidget* w, T* mod, int param, EdgeTab tab, std::function<bool()> shown,
-                                 const Gesture& cmd, std::function<NVGcolor()> colorOf, bool cmdAlone = false) {
-	EdgeLampParam* e =
-	    addEdgeLamp(w, mod, param, -1, tab, [mod, shown]() { return mod->stepKnownShown() && shown(); }, colorOf);
+/** A gate pie's part: an edge lamp on the pie of the member `whose` names
+(`Member::gatePie`), asked every frame before the lamp steps, so a pie on
+one panel can be a handle on another module's pie as it stands now, the
+SEQ's on its block's leftmost TRG's; on its own module's pie `whose` names
+that module always. None named, it has no module, and is not there.
+
+The module is read afresh (`fresh`) as the frame begins and as every event
+reaches the pie, before anything touches it: a module deleted by a key while
+the pointer rests on the pie leaves `whose` naming none at once, so no
+hover, tooltip, press or stroke reaches a module that is gone. The drawing
+and the tooltip's own step come after the frame's. */
+struct GatePie : EdgeLampParam {
+	std::function<Member*()> whose;
+	void fresh() {
+		Member* m = whose();
+		module = m;
+		if (m)
+			paramId = m->gatePie;
+	}
+	void step() override {
+		fresh();
+		EdgeLampParam::step();
+	}
+	void onHover(const HoverEvent& e) override {
+		fresh();
+		EdgeLampParam::onHover(e);
+	}
+	void onEnter(const EnterEvent& e) override {
+		fresh();
+		EdgeLampParam::onEnter(e);
+	}
+	void onLeave(const LeaveEvent& e) override {
+		fresh();
+		EdgeLampParam::onLeave(e);
+	}
+	void onHoverKey(const HoverKeyEvent& e) override {
+		fresh();
+		EdgeLampParam::onHoverKey(e);
+	}
+	void onHoverScroll(const HoverScrollEvent& e) override {
+		fresh();
+		EdgeLampParam::onHoverScroll(e);
+	}
+	void onButton(const ButtonEvent& e) override {
+		fresh();
+		EdgeLampParam::onButton(e);
+	}
+	void onDoubleClick(const DoubleClickEvent& e) override {
+		fresh();
+		EdgeLampParam::onDoubleClick(e);
+	}
+	void onDragStart(const DragStartEvent& e) override {
+		fresh();
+		EdgeLampParam::onDragStart(e);
+	}
+	void strokeMove(const DragMoveEvent& e) override {
+		fresh();
+		EdgeLampParam::strokeMove(e);
+	}
+	void onDragEnd(const DragEndEvent& e) override {
+		fresh();
+		EdgeLampParam::onDragEnd(e);
+	}
+};
+
+/** The gate pie of the member `whose` names, on the top corner of the
+block opening at `blockY` (`gatePieTab`) or wherever `tab` says, shown while
+`shown` says the jack puts out triggers and a step they are a share of is
+known (`Member::stepKnownShown`, the member's own), the one rule for every
+pie, so no module adds its own: a value alone (`EdgeLampParam`), its rim the
+share of the step, shift on the tenths, and the same length on every module
+of its kind touching it (`touchingOf`, the walk `setAlongBlock` takes for a
+jack's variant), in the stroke's one undo: with `cmd` held, or, where
+`cmdAlone`, unless `cmd` is held, a step's pie being set on its whole block
+as its variant arrows set it. A double click's reset reaches the same
+modules. The panel draws its tab (`drawOutBlock`) wherever it is shown. */
+inline GatePie* addGatePie(ModuleWidget* w, std::function<Member*()> whose, EdgeTab tab, std::function<bool()> shown,
+                           const Gesture& cmd, std::function<NVGcolor()> colorOf, bool cmdAlone = false) {
+	Member* now = whose();
+	GatePie* e = addEdgeLamp<GatePie>(w, now, now ? now->gatePie : 0, -1, tab, nullptr, colorOf);
+	e->whose = whose;
+	// Asked only while it has a module (`EdgeLampParam::step`), a member.
+	e->shown = [e, shown]() { return static_cast<Member*>(e->module)->stepKnownShown() && shown(); };
 	e->tenths = &G_GATE_TENTHS;
 	e->tenthsBy = GATE_TENTH;
 	e->strokeGain = PIE_STROKE_GAIN;
@@ -900,15 +968,20 @@ inline EdgeLampParam* addGatePie(ModuleWidget* w, T* mod, int param, EdgeTab tab
 	e->fromDefault = GATE_FULL / 2; // a double click on the trigger, a half-step gate
 	e->bitten = true;
 	(cmdAlone ? e->aloneBy : e->gangBy) = &cmd;
-	e->fillOf = [mod, param]() { return mod->params[param].getValue() / (float)GATE_FULL; };
-	e->gang = [w, mod, param](GestureChanges& g, float v) {
-		for (T* m : touchingOf(w, mod))
-			if (m != mod && m->paramQuantities[param]) {
-				g.note(m, param);
-				m->paramQuantities[param]->setValue(v);
+	e->fillOf = [e]() { return e->module->params[e->paramId].getValue() / (float)GATE_FULL; };
+	e->gang = [w, e](GestureChanges& g, float v) {
+		for (Member* m : touchingOf(w, static_cast<Member*>(e->module)))
+			if (m != e->module && m->paramQuantities[e->paramId]) {
+				g.note(m, e->paramId);
+				m->paramQuantities[e->paramId]->setValue(v);
 			}
 	};
 	return e;
+}
+/** `mod`'s own gate pie, where it puts out the pulses itself. */
+inline GatePie* addGatePie(ModuleWidget* w, Member* mod, EdgeTab tab, std::function<bool()> shown, const Gesture& cmd,
+                           std::function<NVGcolor()> colorOf, bool cmdAlone = false) {
+	return addGatePie(w, [mod]() { return mod; }, tab, shown, cmd, colorOf, cmdAlone);
 }
 
 /** A step's jacks' variants, a CV's, a CRV's, a TRG's, a QNT's and an ATN's
@@ -979,7 +1052,7 @@ struct StepArrows {
 		    "Every step of the block: SET the cable sets the step; JUMP a trigger sends the SEQ's playhead there, a poly cable's channel n playhead n.", &G_VARIANT_ONE);
 		if (mod && mod->gatePie >= 0) {
 			std::function<bool()> when = pieWhen;
-			pie = addGatePie(w, mod, mod->gatePie, gatePieTab(BLOCK_Y, pieSide),
+			pie = addGatePie(w, mod, gatePieTab(BLOCK_Y, pieSide),
 			                 [mod, when]() { return mod->stepOutShown() != STEP_OUT || (when && when()); }, G_GATE_ONE,
 			                 []() { return SCHEME_YELLOW; }, true);
 			pie->inBrowser = false;
@@ -1631,7 +1704,7 @@ inline HintNow& hintNow() {
 not push its neighbours aside, so building a rig fights the hand. It takes
 the name's place while the bracket has nothing else to say: the hint line's
 idle content, laid out and painted by the same `HintLine`, in red, in the
-plugin's heaviest cut (`blockFont`) and a size above the hints'
+plugin's heaviest cut (`blockFont`) and nearly twice the hints' size
 (`SQUEEZE_WARNING_SIZE`), on a patch of the bracket's face that hides the
 name and the grip under it. Where the sentence fits it is centred where the
 name stands and never moves; where it does not, WARNING stands still at the
@@ -1648,7 +1721,9 @@ member. */
 const char* const SQUEEZE_WARNING_HEAD = "WARNING:";
 const char* const SQUEEZE_WARNING_REST =
     "VCV Menu > View > Smart Rearrangement is OFF (recommended ON when using Atomic)";
-const float SQUEEZE_WARNING_SIZE = 7.5f;
+// As large as the bracket's 15 px holds with a descender clear of its foot:
+// at the hints' size it was too small to be seen.
+const float SQUEEZE_WARNING_SIZE = 12.5f;
 struct BracketWarning {
 	FrameId at;
 	HintPlace place;
@@ -1665,7 +1740,16 @@ inline std::map<const ModuleWidget*, BracketWarning>& bracketWarnings() {
 	static std::map<const ModuleWidget*, BracketWarning> by; // by the run's first member
 	return by;
 }
+/** When the warning went up on each rig, by its first member. Kept apart
+from the layouts, which go every frame with the runs (`runsMade` moves each
+frame), or the ticker's clock would start afresh every frame and never pass
+its dwell. */
+inline std::map<const ModuleWidget*, double>& warningSince() {
+	static std::map<const ModuleWidget*, double> by;
+	return by;
+}
 inline void forgetWarning(ModuleWidget* mw) {
+	warningSince().erase(mw);
 	std::map<const ModuleWidget*, BracketWarning>& all = bracketWarnings();
 	for (auto it = all.begin(); it != all.end();)
 		it = it->first == mw || it->second.by == mw ? all.erase(it) : std::next(it);
@@ -1772,19 +1856,21 @@ inline void hintFrame() {
 
 /** The warning of the rig `front` leads, in `front`'s pixels, or null. */
 inline const BracketWarning* warningOf(ModuleWidget* front) {
-	if (settings::squeezeModules || squeezeQuiet().on || !front || engineSilent() || !APP->window || !APP->window->vg)
+	if (settings::squeezeModules || squeezeQuiet().on || !front || engineSilent() || !APP->window || !APP->window->vg) {
+		// Down: the next time it goes up, its ticker starts from its dwell.
+		warningSince().clear();
 		return nullptr;
+	}
 	std::map<const ModuleWidget*, BracketWarning>& all = bracketWarnings();
 	static uint64_t made = 0;
 	if (made != runsMade()) {
 		made = runsMade();
 		all.clear();
 	}
-	const bool fresh = !all.count(front);
+	const double since = warningSince().emplace(front, frameNow()).first->second;
 	BracketWarning& wn = all[front];
 	const FrameId now = frameId();
 	if (now != wn.at) {
-		const double since = fresh ? frameNow() : wn.since;
 		wn = BracketWarning();
 		wn.at = now;
 		wn.since = since;

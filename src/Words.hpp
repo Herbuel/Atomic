@@ -279,7 +279,7 @@ gate, anywhere else back to the trigger (`EdgeLampParam::fromDefault`). */
 inline const Gesture G_GATE_DOUBLE = declare(On::Double, Mod::None, Rank::Invented, "Double-click: trigger or half gate");
 inline const Gesture G_GATE_DRAG = declare(On::Drag, Mod::None, Rank::Known, "Drag: gate length");
 inline const Gesture G_GATE_TENTHS = declare(On::Drag, Mod::Shift, Rank::Known, RACK_MOD_SHIFT_NAME "-drag: by tenths");
-inline const Gesture G_GATE_ONE = declare(On::Drag, Mod::Command, Rank::Block, RACK_MOD_CTRL_NAME "-drag or double-click: this step alone");
+inline const Gesture G_GATE_ONE = declare(On::Drag, Mod::Command, Rank::Block, RACK_MOD_CTRL_NAME "-drag or double-click: this step");
 inline const Gesture G_GATE_SEQS = declare(On::Drag, Mod::Command, Rank::Block, RACK_MOD_CTRL_NAME "-drag: every SEQ beside alike");
 const char* const GATE_LESSON = "How long each pulse stands: empty, a trigger; set, that share of the step, up to "
                                 "the whole step, a gate that still falls before the next.";

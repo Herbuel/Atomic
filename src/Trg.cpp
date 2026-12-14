@@ -134,9 +134,9 @@ struct Trg final : Cartridge, Probe {
 	/** The block I lead fires its lit steps as pulses, the corner lit, or
 	holds them as gates, the corner dark: asked by the Seq at each wake. */
 	bool pulsesSteps() override { return pulseMode(); }
-	int addLane(int col, bool across) override {
+	int addLane(int col, bool across, bool ghost) override {
 		acrossWork = acrossWork || across;
-		return Cartridge::addLane(col, across);
+		return Cartridge::addLane(col, across, ghost);
 	}
 	/** Whether the rings are pulse buttons: alone, and the corner's pulse
 	lit. A member's rings always toggle, its corner being the block's mode

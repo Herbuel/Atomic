@@ -342,6 +342,9 @@ wake every sample. Plain fields, the engine's. */
 	std::atomic<int> headsNow{1}, cutNow{0};
 	std::atomic<bool> gatesNow{false}; // walking Trgs, for the switch
 	std::atomic<bool> heldNow{false}; // and their block holding its lit steps as gates (`gateHeld`), for OUT's name
+	// And the block's leftmost, by Rack's id, -1 for none: the TRG whose gate
+	// pie my TRIG pulses stand by, handled on OUT's block too (`SeqWidget`).
+	std::atomic<int64_t> leadNow{-1};
 	std::atomic<bool> overCVNow{false}; // walking CVs, Atns or Qnts: the blocks PREVIEW means something over
 	std::atomic<bool> aloneNow{false}; // nothing to walk: an arpeggiator, its own clock jack
 	std::atomic<bool> polyArpNow{false}; // alone, its steps the channels of the Poly to its left
@@ -1618,6 +1621,7 @@ wake every sample. Plain fields, the engine's. */
 		overCVNow.store(overCVWork, std::memory_order_relaxed);
 		gatesNow.store(gatesWork, std::memory_order_relaxed);
 		heldNow.store(gatesWork && gateHeld, std::memory_order_relaxed);
+		leadNow.store(gatesWork && !chain.empty() ? chain[0]->id : -1, std::memory_order_relaxed);
 		outPoly.store(outPolyWork, std::memory_order_relaxed);
 		headsNow.store(headsParsed, std::memory_order_relaxed);
 		cutNow.store(headsParsed > 1 ? composedCut : 0, std::memory_order_relaxed);
@@ -1649,7 +1653,7 @@ wake every sample. Plain fields, the engine's. */
 		const bool wide = across();
 		acrossParsed = wide;
 		for (Cartridge* c : chain) {
-			const int l = c->addLane(color, wide);
+			const int l = c->addLane(color, wide, owner != nullptr);
 			if (lane < 0)
 				lane = l;
 		}
@@ -1694,7 +1698,6 @@ wake every sample. Plain fields, the engine's. */
 	// (`keepStep`), minus one once it has landed: a change of POS that is
 	// not my own write landing is a hand's, for every playhead.
 	float stepSeen = 0.f, stepPosted = -1.f;
-	bool arrived = false; // a ghost: whether its channel has ever been in force
 	// The jacks my own playhead writes: OUT and the pulse jack, or with ghosts
 	// in force private ones, which `composeJacks` sets out on OUT with theirs.
 	Output ownCv, ownPulse;
@@ -1758,51 +1761,109 @@ wake every sample. Plain fields, the engine's. */
 	}
 	int headsMost() override { return !owner && pooled.load(std::memory_order_acquire) ? GHOSTS : 0; }
 	bool headsStale() override { return headsWanted() != headsParsed; }
+	/** A playhead arriving takes on the whole walk of the one on the channel
+	below it, `from`: where it stands and how far through, its count, rate
+	turn and direction, ONCE, what its jacks hear and sound, the band limit
+	and the glide under way, Eco's stairs and sleep. With the same volts on
+	its channel it then plays as that one does, sample for sample; a volt of
+	its own moves it apart. Not taken, being mine by nature: who owns me, my
+	channel, my lane and block (the parse's), my pool and my jacks' place on
+	OUT. The fields every wake works out afresh are taken too, so nothing
+	waits on a wake to agree. A field added to the walk is added here. */
+	void takeWalk(const Seq& f) {
+		params[STEP_PARAM].value = f.params[STEP_PARAM].value;
+		// Where it walks, and how.
+		count = f.count; pos = f.pos; dir = f.dir; lastDir = f.lastDir; cycle = f.cycle;
+		wr = f.wr; ownCnt = f.ownCnt; clockIn = f.clockIn; walkPos = f.walkPos;
+		rate = f.rate; rate.kept = f.rate.kept ? &rateKept : nullptr; rateKept = f.rateKept;
+		onceWork = f.onceWork; onceWas = f.onceWas;
+		lastFromStep = f.lastFromStep; lastFromAlong = f.lastFromAlong; lastBy = f.lastBy;
+		ctP0 = f.ctP0; ctBFrac = f.ctBFrac; ctR = f.ctR; ctPlaces = f.ctPlaces; ctBWhole = f.ctBWhole;
+		ctFrom = f.ctFrom; ctResets = f.ctResets; ctStarts = f.ctStarts;
+		rtPlaces = f.rtPlaces; rtFrame = f.rtFrame; rtFrom = f.rtFrom; rtResets = f.rtResets; rtStarts = f.rtStarts;
+		rateTurnOn = f.rateTurnOn; rtSpeedWas = f.rtSpeedWas; rtSweep = f.rtSweep; rtAtEnd = f.rtAtEnd;
+		rateWalkWork = f.rateWalkWork; rateSetWork = f.rateSetWork; walkRatio = f.walkRatio; setRatio = f.setRatio;
+		rateVoltsWork = f.rateVoltsWork; rtAsk = f.rtAsk; rtWNum = f.rtWNum; rtWDen = f.rtWDen; rtBehind = f.rtBehind;
+		frameWork = f.frameWork; rateCvWork = f.rateCvWork; phaseWork = f.phaseWork;
+		basePos = f.basePos; baseAlongWork = f.baseAlongWork; resetArm = f.resetArm;
+		baseShownWork = f.baseShownWork; armedShownWork = f.armedShownWork; headDrive = f.headDrive;
+		std::copy(f.struck, f.struck + MAX_SEQ_STEPS, struck); strikeGen = f.strikeGen; guarding = f.guarding;
+		// What it heard of its driver and its jacks.
+		countHeard = f.countHeard; heardFrom = f.heardFrom; heardPulses = f.heardPulses; knownPeriod = f.knownPeriod;
+		resetFrom = f.resetFrom; heardResets = f.heardResets; rigResetAfter = f.rigResetAfter; rigResetBinds = f.rigResetBinds;
+		cableWaiting = f.cableWaiting; in = f.in; rst = f.rst; drive = f.drive; lastDrive = f.lastDrive;
+		resetAsked = f.resetAsked; resetByHand = f.resetByHand; jumpAsked = f.jumpAsked; synced = f.synced;
+		lastWalkPos = f.lastWalkPos; lastCount = f.lastCount; lastPick = f.lastPick;
+		walkMember = f.walkMember; walkWithin = f.walkWithin; keptStep = -1; keptFrom = f.keptFrom;
+		heardAt = f.heardAt; phasedAt = f.phasedAt; tookTold = f.tookTold; acrossSeen = f.acrossSeen; fineWork = f.fineWork;
+		// Eco's sleep is not taken: it was slept on the volts below, and an
+		// edge of my own on the sample I arrive must be heard.
+		woke = f.woke; restUntil = 0; windowNow = f.windowNow; phaseHeard = f.phaseHeard;
+		phaseStillAt = f.phaseStillAt; freshAt = f.freshAt; freshWhole = f.freshWhole; turnDue = f.turnDue;
+		// What the readers saw and the landings fired.
+		lastBegan = f.lastBegan; lastStarts = f.lastStarts; lastAims = f.lastAims; lastArmed = f.lastArmed;
+		trigBegan = f.trigBegan; gatesBegan = f.gatesBegan; trigFired = f.trigFired; gatesFired = f.gatesFired;
+		preFor = f.preFor; prePlace = f.prePlace; preMember = f.preMember; preWithin = f.preWithin;
+		silentWork = f.silentWork; nextDue = f.nextDue; startLapses = f.startLapses; rampsFine = f.rampsFine;
+		lastFireAt = f.lastFireAt; prevFireAt = f.prevFireAt; fireBefore = f.fireBefore; fireLenAt = f.fireLenAt;
+		fireLen = f.fireLen; fireLenReaimed = f.fireLenReaimed; fired = f.fired; trig = f.trig; tie = f.tie;
+		gateMask = f.gateMask; gateWide = f.gateWide; gateRings = f.gateRings; gateHeld = f.gateHeld; gatePulse = f.gatePulse;
+		latchOn = f.latchOn; latchMember = f.latchMember; latchSub = f.latchSub; latchN = f.latchN;
+		std::copy(f.latchHigh, f.latchHigh + TRG_RINGS, latchHigh);
+		aheadMember = f.aheadMember; aheadSub = f.aheadSub; aheadMask = f.aheadMask;
+		shownPlace = f.shownPlace; walkPlace = f.walkPlace; heardPlace = f.heardPlace;
+		soundedPos = f.soundedPos; soundedPlace = f.soundedPlace; soundedMember = f.soundedMember;
+		soundedWithin = f.soundedWithin; soundedLookedPos = f.soundedLookedPos;
+		soundedLookedCount = f.soundedLookedCount; soundedLookedSerial = f.soundedLookedSerial;
+		lateAt = f.lateAt; lateReaimed = f.lateReaimed; lateStart = f.lateStart; lateRound = f.lateRound;
+		lateStartOne = f.lateStartOne; heldBack = f.heldBack;
+		fineWas = f.fineWas; fineReady = f.fineReady; std::copy(f.fineParams, f.fineParams + 6, fineParams);
+		fineTurned = f.fineTurned; fineTurn = f.fineTurn; fineFromStep = f.fineFromStep; wholeWas = f.wholeWas;
+		// What named the one I copy as itself names me: my own clock's count
+		// and its source.
+		const tree::Node* was = &f;
+		for (const tree::Node** p : {&ownCnt.source, &heardFrom, &ctFrom, &rtFrom, &resetFrom})
+			if (*p == was)
+				*p = this;
+		for (ThisWake* w : {&fineWas, &wholeWas})
+			if (w->cnt == &f.ownCnt)
+				w->cnt = &ownCnt;
+		// What it sounds: the jacks, the band limit, the glide, the coast.
+		Output& cv = outputs[CV_OUTPUT];
+		const Output& fcv = *f.cvJack;
+		cv.channels = fcv.channels;
+		std::copy(fcv.voltages, fcv.voltages + PORT_MAX_CHANNELS, cv.voltages);
+		outputs[STEP_OUTPUT].voltages[0] = f.pulseOut->voltages[0];
+		jackWidth = f.jackWidth; playedNotes = f.playedNotes; winOut = f.winOut;
+		std::copy(f.bleps, f.bleps + PORT_MAX_CHANNELS, bleps); blepN = f.blepN; blepFrame = f.blepFrame;
+		blepBegan = f.blepBegan; blepStarts = f.blepStarts; blepAlong = f.blepAlong; blepOwnAlong = f.blepOwnAlong;
+		blepPlace = f.blepPlace; blepTAlong = f.blepTAlong; blepTail = f.blepTail;
+		std::copy(f.blepWas, f.blepWas + PORT_MAX_CHANNELS, blepWas);
+		std::copy(f.blepSlope, f.blepSlope + PORT_MAX_CHANNELS, blepSlope);
+		std::copy(f.blepOut, f.blepOut + PORT_MAX_CHANNELS, blepOut);
+		std::copy(f.over4.get(), f.over4.get() + PORT_MAX_CHANNELS, over4.get());
+		blepCurve = f.blepCurve; blepFlip = f.blepFlip; blepOver = f.blepOver;
+		ecoLine = f.ecoLine; ecoRing = f.ecoRing; phaseUp = f.phaseUp;
+		subFromStep = f.subFromStep; subFromFrame = f.subFromFrame; subStarts = f.subStarts; subFromAlong = f.subFromAlong;
+		blepSubPlace = f.blepSubPlace; blepSubAlong = f.blepSubAlong; blepSubOk = f.blepSubOk;
+		slewOnWork = f.slewOnWork; blepWork = f.blepWork; overWork = f.overWork; controlWork = f.controlWork; hertzWas = f.hertzWas;
+		slewModeWork = f.slewModeWork; slewN = f.slewN; slewMember = f.slewMember; slewStep = f.slewStep;
+		std::copy(f.slewOut, f.slewOut + PORT_MAX_CHANNELS, slewOut);
+		std::copy(f.slewErr, f.slewErr + PORT_MAX_CHANNELS, slewErr);
+		fadeFrom = f.fadeFrom; slewErrN = f.slewErrN; slewLen = f.slewLen; slewAt = f.slewAt;
+		slewFrame = f.slewFrame; slewLeft = f.slewLeft;
+		coastKind = f.coastKind; std::copy(f.naive, f.naive + PORT_MAX_CHANNELS, naive); naiveN = f.naiveN;
+		voiceOn = f.voiceOn; voiceNow = f.voiceNow; voiceLast = f.voiceLast; voiceUntil = f.voiceUntil;
+		voiceK = f.voiceK; voiceBack = f.voiceBack; voiceFlip = f.voiceFlip;
+	}
 	int pushHeads(std::vector<Member*>& to, bool bonding) override {
 		const int n = headsWanted();
 		if (bonding && n > 1)
 			stepSeen = params[STEP_PARAM].value;
 		if (bonding && n != headsParsed) {
-			// A playhead arriving for the first time stands where I was set
-			// to stand; one returning keeps the step it left on.
-			// Every playhead arriving or returning plays with my knobs as
-			// they stand, not as they stood when it left; what `mirror`
-			// has yet to see of them it hands every playhead in force.
-			for (int k = std::max(headsParsed, 1) - 1; k < n - 1; k++) {
-				Seq* g = ghosts[k].get();
-				for (int p = 0; p < PARAMS_LEN; p++)
-					if (p != STEP_PARAM)
-						g->params[p].value = params[p].value;
-				g->setRateFree(rateFreeSet());
-				// Its triggers as those of a Seq that stood on its cable all
-				// along: a mono cable's as mine, which heard the same volts, a
-				// channel that was not there low, nought volts, so an edge
-				// arriving with the channel is heard (a trigger never fed takes
-				// a high first reading as no edge). Before my first wake none
-				// has heard anything, as a Seq born with me.
-				if (woke) {
-					dsp::SchmittTrigger low;
-					low.process(0.f, TRIG_LOW, TRIG_HIGH);
-					const int clocks = inputs[CLOCK_INPUT].channels;
-					if (clocks > 0)
-						g->clockIn.trig = clocks == 1 ? clockIn.trig : low;
-					g->rst = inputs[RESET_INPUT].channels > 1 ? low : rst;
-				}
-				if (!g->arrived) {
-					g->arrived = true;
-					g->params[STEP_PARAM].value = params[STEP_PARAM].value;
-				}
-				else {
-					// Returning, its channel arrives on OUT afresh, on its value,
-					// as any channel a jack did not hold: neither band-limited
-					// nor slewed from what it sounded when it left, which a Seq
-					// that stood on its cable meanwhile left long ago.
-					g->blepN = 0;
-					g->slewN = 0;
-				}
-			}
-			// My own playhead's jacks moved, the values they stand at taken
-			// along so nothing clicks.
+			// My own playhead's jacks moved first, the values they stand at
+			// taken along so nothing clicks, so a playhead arriving copies
+			// them from where they now stand.
 			Output& cv = outputs[CV_OUTPUT];
 			Output& pulse = outputs[STEP_OUTPUT];
 			if (n > 1 && headsParsed <= 1) {
@@ -1819,6 +1880,21 @@ wake every sample. Plain fields, the engine's. */
 				pulse.voltages[0] = ownPulse.voltages[0];
 				cvJack = &cv;
 				pulseOut = &pulse;
+			}
+			// Every playhead arriving, for the first time or returning, is
+			// the one on the channel below it over again (`takeWalk`), mine
+			// for the first ghost: a sixteen-channel cable of nought volts
+			// dropped into a mono one's jack is sixteen playheads playing as
+			// one, until volts of their own move them apart. It plays with
+			// my knobs as they stand; what `mirror` has yet to see of them
+			// it hands every playhead in force.
+			for (int k = std::max(headsParsed, 1) - 1; k < n - 1; k++) {
+				Seq* g = ghosts[k].get();
+				for (int p = 0; p < PARAMS_LEN; p++)
+					if (p != STEP_PARAM)
+						g->params[p].value = params[p].value;
+				g->setRateFree(rateFreeSet());
+				g->takeWalk(k == 0 ? *this : *ghosts[k - 1]);
 			}
 			headsParsed = n;
 		}

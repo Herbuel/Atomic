@@ -18,6 +18,10 @@ const float SEQ_DIODE_Y = SEQ_OUT2_Y + JACK_R;
 const EdgeTab SEQ_BLEP_TAB = {SEQ_DIODE_Y, -1, 1}, SEQ_OVER_TAB = {SEQ_DIODE_Y, 1, 1};
 // The slew's lamp, on the right edge level with OUT, beside no corner.
 const EdgeTab SEQ_SLEW_TAB = {seqCapY(6), 1};
+// The gate pie of the TRIG over a block of TRGs, in the slew's place, which
+// is free there: beside OUT's caption, the pie OUT's own as the corner's is
+// the pulse jack's, bitten out of the edge.
+const EdgeTab SEQ_TRIG_PIE_TAB = {seqCapY(6), 1, 0, true};
 // The block opens a little further above STEP than the lip alone gives, for
 // air: BLOCK_AIR in Look.hpp, which every two-jack block now shares.
 const float SEQ_BLOCK_Y = blockTop(seqCapY(5)) - BLOCK_AIR;
@@ -167,6 +171,8 @@ struct HeadScreen : Screen {
 
 struct SeqPanel : Panel {
 	Seq* module = nullptr;
+	EdgeLampParam* trigPie = nullptr; // the TRIG's gate pie, its tab drawn while it is there (`SeqWidget`)
+	bool trigPieOn() const { return trigPie && trigPie->visible; }
 	uint64_t version() override {
 		if (!module)
 			return 0;
@@ -176,7 +182,8 @@ struct SeqPanel : Panel {
 		       (relaxed(module->overAtnNow) || relaxed(module->overQntNow) ? 32 : 0) |
 		       (module->triggersShown() ? 64 : 0) | (rateFreeOf(module, module->rateSet()) ? 128 : 0) |
 		       (module->slewShown() ? 256 : 0) | (module->bandShown() ? 512 : 0) | (module->overShown() ? 1024 : 0) |
-		       ((uint64_t)module->pulseJack() << 11) | (module->heldShown() ? 1u << 14 : 0);
+		       ((uint64_t)module->pulseJack() << 11) | (module->heldShown() ? 1u << 14 : 0) |
+		       (trigPieOn() ? 1u << 15 : 0);
 	}
 	void draw(const DrawArgs& args) override {
 		NVGcontext* vg = args.vg;
@@ -231,6 +238,8 @@ struct SeqPanel : Panel {
 		// a step is known (`addGatePie`).
 		if (!module || module->stepKnownShown())
 			tabs.push_back(gatePieTab(SEQ_BLOCK_Y));
+		if (trigPieOn())
+			tabs.push_back(SEQ_TRIG_PIE_TAB);
 		drawOutBlock(vg, SEQ_BLOCK_Y, SEQ_BLOCK_H, tabs);
 		drawCaption(vg, CX, seqCapY(5), Seq::pulseWord(module ? module->pulseJack() : Seq::PULSE_EOC), PALE);
 		// The jack says what it carries: one channel, or several. Over Trgs,
@@ -682,9 +691,17 @@ struct SeqWidget : MemberWidget {
 		// Its gate pie on the block's top right corner, over the pulse
 		// jack, after the arrows so it takes the hand where their strip
 		// reaches it; in the Seq's colour, as the slew.
-		addGatePie(this, module, Seq::GATE_PARAM, gatePieTab(SEQ_BLOCK_Y), []() { return true; }, G_GATE_SEQS,
+		addGatePie(this, module, gatePieTab(SEQ_BLOCK_Y), []() { return true; }, G_GATE_SEQS,
 		           [module]() { return playColor(module ? module->shownColor() : 0); });
 		addOutput(createOutputCentered<OutPort>(mm2px(Vec(CX, SEQ_OUT2_Y)), module, Seq::CV_OUTPUT));
+		// While OUT reads TRIG, a second handle on the gate pie its pulses
+		// stand by, the block's leftmost TRG's (`Seq::leadNow`), beside OUT:
+		// the one value, the TRG's gestures, the TRG's rule for when.
+		panel->trigPie = addGatePie(
+		    this, [this, module]() { return module ? memberInRun(this, relaxed(module->leadNow)) : nullptr; },
+		    SEQ_TRIG_PIE_TAB, [module]() { return module->triggersShown() && !module->heldShown(); }, G_GATE_ONE,
+		    []() { return SCHEME_YELLOW; }, true);
+		panel->trigPie->inBrowser = false;
 		// The slew, a lamp on the block's right edge beside OUT, lit while
 		// it is on, there only where it acts (`Seq::slewShown`): over CVs
 		// and CRVs, over Atns in Step, and standing alone. Oversampling's diode is

@@ -986,11 +986,13 @@ struct EdgeLampParam : Hovered<VerticalDragParam>, DarkFace {
 /** An edge lamp for `paramId` of `module`, switched by `onParam` (itself,
 for a switch alone), centred on `tab`, on the out block every panel places
 at BLOCK_INSET. The panel draws the tab, in the block's outline, wherever
-the lamp is `shown` (`drawOutBlock`), so the two name one `EdgeTab`. */
-inline EdgeLampParam* addEdgeLamp(ModuleWidget* mw, Module* module, int paramId, int onParam, EdgeTab tab,
-                                  std::function<bool()> shown, std::function<NVGcolor()> colorOf) {
+the lamp is `shown` (`drawOutBlock`), so the two name one `EdgeTab`. `L`,
+the part, an edge lamp or one made of it (a gate pie, `GatePie`). */
+template <class L = EdgeLampParam>
+inline L* addEdgeLamp(ModuleWidget* mw, Module* module, int paramId, int onParam, EdgeTab tab,
+                      std::function<bool()> shown, std::function<NVGcolor()> colorOf) {
 	const float x = tab.side < 0 ? BLOCK_INSET : PANEL_W - BLOCK_INSET;
-	EdgeLampParam* e = createParamCentered<EdgeLampParam>(mm2px(Vec(x, tab.yMm)), module, paramId);
+	L* e = createParamCentered<L>(mm2px(Vec(x, tab.yMm)), module, paramId);
 	e->onParam = onParam;
 	e->ring = mm2px(tabRadiusMm(tab));
 	e->side = tab.side;

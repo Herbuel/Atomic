@@ -157,8 +157,10 @@ struct Cartridge : Member, MemberFace {
 	// Count in the low 4 bits, then a lit bit per lane from bit 4, then a
 	// 4-bit colour per lane from bit 11, then a halo bit per lane from bit
 	// 39, and bit 46 for a lane past the drawn ones lit here (`UNDRAWN_LIT`).
-	// Stable across the block, so every member of it divides its screen the
-	// same way.
+	// The count is the block's, the same on every member, and so are the
+	// slots while every lane fits; past seven, the slots are this member's
+	// own, the lanes standing on it as `chooseSlots` picks them, so a poly
+	// cable's ghosts never push a Seq's playhead off.
 	std::atomic<uint64_t> lanesPacked{0};
 	static constexpr uint64_t UNDRAWN_LIT = (uint64_t)1 << 46;
 	static_assert(39 + MAX_DRAWN_LANES <= 46, "the halo bits end before UNDRAWN_LIT");
@@ -500,6 +502,9 @@ struct Cartridge : Member, MemberFace {
 	bool laneBase[MAX_LANES] = {}; // the walk's own step before a phase turn, for the halo
 	uint8_t laneDim[MAX_LANES] = {}; // a fade's weight, how far dimmed in 255ths, nought full (`weigh`)
 	bool laneDimHalo[MAX_LANES] = {}; // and the halo dimmed with the line
+	bool laneGhost[MAX_LANES] = {}; // a poly channel's playhead, not a Seq's own (`addLane`)
+	// The lane each drawn slot shows this wake, -1 for none (`packLanes`).
+	int8_t slotLane[MAX_DRAWN_LANES] = {-1, -1, -1, -1, -1, -1, -1};
 	Routed routed; // what the Seqs walking me route into me, a lane each
 	// What this wake makes of the screens, kept plain until it is published.
 	// Two colours and not one: `colorWork` is what the cartridge made of the
@@ -763,10 +768,11 @@ struct Cartridge : Member, MemberFace {
 	}
 	bool holding() override { return heldNow; }
 	bool previewing() override { return heldNow || hoveredNow; }
-	int addLane(int col, bool across) override {
+	int addLane(int col, bool across, bool ghost) override {
 		if (nlanes >= MAX_LANES)
 			return -1;
 		laneColor[nlanes] = col;
+		laneGhost[nlanes] = ghost;
 		laneLit[nlanes] = false;
 		laneBase[nlanes] = false;
 		return nlanes++;
@@ -782,21 +788,61 @@ struct Cartridge : Member, MemberFace {
 	/** What every screen of a member asks before it dims itself: acting on
 	the rig, or standing under a playhead. One rule, one place. */
 	bool liveNow() const { return relaxed(actingNow) || underPlayhead(); }
+	/** The lanes my drawn slots show this wake, into `slotLane`, in lane
+	order. Where the block's lanes all fit, each is its own slot, as ever.
+	Past that, of the lanes lit or haloed here, every Seq's own playhead is
+	chosen first, then the poly channels' ghosts while room is left, each
+	in lane order; so a second Seq's playhead is never pushed off by a
+	first's poly heads, and ghosts are culled only on a member holding more
+	than the slots. Returns whether a lit lane was left out. */
+	bool chooseSlots() {
+		if (nlanes <= MAX_DRAWN_LANES) {
+			for (int s = 0; s < MAX_DRAWN_LANES; s++)
+				slotLane[s] = (int8_t)(s < nlanes ? s : -1);
+			return false;
+		}
+		LaneBits chosen = 0;
+		int n = 0;
+		bool left = false;
+		for (int pass = 0; pass < 2; pass++)
+			for (int i = 0; i < nlanes; i++) {
+				if (laneGhost[i] != (pass == 1) || !(laneLit[i] || laneBase[i]))
+					continue;
+				if (n < MAX_DRAWN_LANES) {
+					chosen |= (LaneBits)(1u << i);
+					n++;
+				} else
+					left = left || laneLit[i];
+			}
+		int s = 0;
+		for (int i = 0; i < nlanes; i++)
+			if (chosen & (1u << i))
+				slotLane[s++] = (int8_t)i;
+		for (; s < MAX_DRAWN_LANES; s++)
+			slotLane[s] = -1;
+		return left;
+	}
+	/** The count stays the block's lanes up to the slots, the same on every
+	member; each slot carries its chosen lane's colour, light, halo and
+	weight, and a slot with none is dark. */
 	void packLanes() {
 		uint64_t lanes = 0, weights = 0;
 		const int drawn = std::min(nlanes, MAX_DRAWN_LANES);
-		for (int i = 0; i < drawn; i++) {
-			lanes |= (uint64_t)clamp(laneColor[i], 0, MAX_COLORS - 1) << (11 + 4 * i);
+		const bool left = chooseSlots();
+		for (int s = 0; s < MAX_DRAWN_LANES; s++) {
+			const int i = slotLane[s];
+			if (i < 0)
+				break;
+			lanes |= (uint64_t)clamp(laneColor[i], 0, MAX_COLORS - 1) << (11 + 4 * s);
 			if (laneLit[i])
-				lanes |= (uint64_t)1 << (4 + i);
+				lanes |= (uint64_t)1 << (4 + s);
 			if (laneBase[i])
-				lanes |= (uint64_t)1 << (39 + i);
-			weights |= ((uint64_t)laneDim[i] | (laneDimHalo[i] ? 0x100u : 0u)) << (9 * i);
+				lanes |= (uint64_t)1 << (39 + s);
+			weights |= ((uint64_t)laneDim[i] | (laneDimHalo[i] ? 0x100u : 0u)) << (9 * s);
 		}
 		lanes |= (uint64_t)drawn;
-		for (int i = drawn; i < nlanes; i++)
-			if (laneLit[i])
-				lanes |= UNDRAWN_LIT;
+		if (left)
+			lanes |= UNDRAWN_LIT;
 		// Nothing weighed now or last time: the lanes alone, one word.
 		if (weights == 0 && weightsWas == 0) {
 			lanesPacked.store(lanes, std::memory_order_relaxed);
