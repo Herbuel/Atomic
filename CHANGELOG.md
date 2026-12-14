@@ -24,7 +24,7 @@ Gates on every trigger, the Optimizer, a poly cable that plays a playhead a chan
 
 **The screens dial at the same pace on every computer.** A drag on a screen (a CLK's tempo, a rate, a step's value) used to count pixels at a pace tuned on a Mac, whose pointer gives very few pixels for a slow hand; a Windows mouse gives several times as many for the same move, so there the screens jumped and could hardly be dialled. Now every screen and pie counts how far the pointer travels on the monitor, whatever the platform and Rack's zoom, at half the old pace, and Mouse sensitivity in Atomic Global Settings speeds it up or slows it down for every Atomic screen at once. Thanks to Omri Cohen, whose livestream showed it.
 
-**The reset jacks are named by what they do.** In BPM a SEQ's reset jack reads RERUN, and its tooltip says whether a trigger restarts at once or arms for the next pulse; the CLK's reads R.ALL where SEQs are in its reach, RESET where none are. In hertz they read SYNC and S.ALL. The jacks themselves are unchanged.
+**The reset jacks are named by what they do.** In BPM a SEQ's reset jack reads RETURN, and its tooltip says whether a trigger restarts at once or arms for the next pulse; the CLK's reads R.ALL where SEQs are in its reach, RESET where none are. In hertz they read SYNC and S.ALL. The jacks themselves are unchanged.
 
 **POLY and MIX say what an earlier gatherer took.** A gatherer's strip says when a POLY to its left already took a SEQ, and a row whose SEQ arpeggiates a POLY says so, so a POLY with fewer channels than expected explains itself.
 
